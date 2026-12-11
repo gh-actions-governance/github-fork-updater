@@ -29,13 +29,39 @@ function ParseIssueTitle {
 
 $sourceDirectory = "source"
 
+function InvokeAuthenticatedForkGit {
+    param (
+        [string] $forkUrl,
+        [string] $PAT,
+        [string[]] $gitArguments
+    )
+
+    if ([string]::IsNullOrWhiteSpace($PAT)) {
+        throw "A token is required to authenticate Git operations on the fork."
+    }
+
+    $previousHeader = [Environment]::GetEnvironmentVariable("GITHUB_FORK_AUTHORIZATION_HEADER", "Process")
+    try {
+        $encodedCredentials = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$PAT"))
+        [Environment]::SetEnvironmentVariable("GITHUB_FORK_AUTHORIZATION_HEADER", "Authorization: Basic $encodedCredentials", "Process")
+        # Only the fork receives this header; the token is never a Git argument or persisted configuration.
+        git -c credential.helper= --config-env="http.$forkUrl.extraHeader=GITHUB_FORK_AUTHORIZATION_HEADER" @gitArguments
+        if ($LASTEXITCODE -ne 0) {
+            throw "Authenticated Git operation failed with exit code [$LASTEXITCODE]."
+        }
+    }
+    finally {
+        [Environment]::SetEnvironmentVariable("GITHUB_FORK_AUTHORIZATION_HEADER", $previousHeader, "Process")
+    }
+}
+
 function UpdateFork {
     param (
         [string] $fork,
         [string] $PAT
     )
 
-    $forkUrl = GetForkCloneUrl -fork $fork -PAT $PAT
+    $forkUrl = GetForkCloneUrl -fork $fork
 
     # set user settings
     git config --global user.email "noreply@githubupdater.com"
@@ -44,8 +70,8 @@ function UpdateFork {
     # create new temp dir to hold the fork
     New-Item -ItemType Directory $sourceDirectory
     Set-Location $sourceDirectory
-    Write-Host "Clone fork from url [$forkUrl]"
-    git clone $forkUrl .
+    Write-Information "Clone fork from url [$forkUrl]" -InformationAction Continue
+    InvokeAuthenticatedForkGit -forkUrl $forkUrl -PAT $PAT -gitArguments @("clone", "--", $forkUrl, ".")
 
     $parent = GetParentInfo -fork $fork -PAT $PAT
     Write-Host "Found forks parent with url [$($parent.parentUrl)]"
@@ -75,7 +101,7 @@ function UpdateFork {
 
     # push the changes back to your repo
     Write-Host "Pushing changes back to fork"
-    git push origin $parent.parentDefaultBranch --tags --force
+    InvokeAuthenticatedForkGit -forkUrl $forkUrl -PAT $PAT -gitArguments @("push", "origin", $parent.parentDefaultBranch, "--tags", "--force")
 
     Write-Host "Completed fork update"
 }
@@ -116,8 +142,10 @@ function Main {
 # uncomment for local testing
 #$issueTitle = "Parent repository for [rajbos/pickles] has updates available"; $PAT=$env:GitHubPAT; $repoName = "rajbos/github-fork-updater"; $issueId = 24
 
-$result = Main -issueTitle $issueTitle -PAT $PAT -issueId $issueId -issuesRepository $issuesRepository
-if ($result -eq 1) {
-    Write-Host "Error with the update of the fork, returning with failure"
-    exit 1
+if ($MyInvocation.InvocationName -ne '.') {
+    $result = Main -issueTitle $issueTitle -PAT $PAT -issueId $issueId -issuesRepository $issuesRepository
+    if ($result -eq 1) {
+        Write-Host "Error with the update of the fork, returning with failure"
+        exit 1
+    }
 }

@@ -56,6 +56,12 @@ There are two ways to create this token:
 
 You can read more information about this in this [blogpost](https://devopsjournal.io/blog/2022/01/03/GitHub-Tokens).
 
+Git clone and push use a temporary authorization header scoped to the fork URL.
+The token is not included in clone URLs, Git command arguments, or the cloned
+repository's configuration. The header environment variable is restored after
+each operation, including failures; upstream fetches do not receive it. This
+requires Git 2.31 or later (`--config-env`), available on GitHub-hosted runners.
+
 ### GitHub App security scopes
 To use a GitHub App, create a repository variable called `use_github_app` and set its value to `true`. Then create an app with the following security scopes and install it at the org level with the repositories you want to handle updates for.
 
