@@ -73,6 +73,7 @@ jobs:
       run: |
         try {
           Write-Host "Running Pester tests"
+          Install-Module powershell-yaml -RequiredVersion 0.4.12 -Scope CurrentUser -Force -ErrorAction Stop
           Invoke-Pester -Path . -OutputFormat NUnitXml -OutputFile TestResults.xml
           Write-Host "Pester tests completed"	
         } catch {

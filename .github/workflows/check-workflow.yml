@@ -49,8 +49,12 @@ jobs:
     - id: update_step
       shell: pwsh
       name: Check for updates
+      env:
+        USAGE_OWNERS: ${{ vars.USAGE_OWNERS }}
       run: | 
-        $updateResult = (.\updater.ps1 -orgName ${{ github.repository_owner }} -userName "xxx" -PAT ${{ steps.get-token.outputs.token }} -issuesRepository ${{ github.repository }} )
+        Install-Module powershell-yaml -RequiredVersion 0.4.12 -Scope CurrentUser -Force -ErrorAction Stop
+        $usageOwners = @($env:USAGE_OWNERS -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $updateResult = (.\updater.ps1 -orgName ${{ github.repository_owner }} -userName "xxx" -PAT ${{ steps.get-token.outputs.token }} -issuesRepository ${{ github.repository }} -usageOwners $usageOwners )
         
         if ($null -ne $updateResult) {
           $reposWithUpdates = $updateResult[-1]

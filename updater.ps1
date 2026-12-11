@@ -4,7 +4,8 @@ param (
     [string] $orgName,
     [string] $userName,
     [string] $PAT,
-    [string] $issuesRepository
+    [string] $issuesRepository,
+    [string[]] $usageOwners
 )
 
 # example parameters:
@@ -132,7 +133,8 @@ function CreateIssueFor {
         [string] $issuesRepositoryName,
         [object] $existingIssues,
         [string] $PAT,
-        [string] $userName
+        [string] $userName,
+        [object] $usageScan
     )
 
     #Write-Host "- repoName $($repoInfo.repoName)"
@@ -144,6 +146,10 @@ function CreateIssueFor {
         $issueTitle = "Parent repository for [$($repoInfo.repoName)] is archived"
         $body = "The parent repository for **[$($repoInfo.repoName)](https://github.com/$($repoInfo.repoName))** is archived. `r`n### Important!`r`nConsider revisiting the usage and find alternatives.`r`nLeave this issue open or it will be recreated."
         $labels = "parent-archived"
+        if ($null -ne $usageScan) {
+            $section = Get-ActionUsageMessage -scan $usageScan -fork $repoInfo.repoName -parentUrl $repoInfo.parentUrl
+            $body = Set-ActionUsageSection -body $body -section $section
+        }
     } else {
         $body = "The parent repository for **[$($repoInfo.repoName)](https://github.com/$($repoInfo.repoName))** has updates available. `r`n### Important!`r`nClick on this [compare link]($($repoInfo.compareUrl)) to check the incoming changes before updating the fork. `r`n `r`n### To update the fork`r`nAdd the label **update-fork** to this issue to update the fork automatically."
         $issueTitle = "Parent repository for [$($repoInfo.repoName)] has updates available"
@@ -152,11 +158,21 @@ function CreateIssueFor {
     $existingIssueForRepo = $existingIssues | Where-Object {$_.title -eq $issueTitle}
 
     if ($null -eq $existingIssueForRepo) {
-        CreateNewIssueForRepo -repoInfo $repo -issuesRepositoryName $issuesRepository -title $issueTitle -body $body -PAT $PAT -userName $userName -labels $labels
+        CreateNewIssueForRepo -repoInfo $repoInfo -issuesRepositoryName $issuesRepositoryName -title $issueTitle -body $body -PAT $PAT -userName $userName -labels $labels
     } 
     else {
-        # the issue already exists. Doesn't make sense to update the existing issue
-        # If we need to, we can send in a PATCH to the same url while adding an 'issue_number' parameter to the body
+        if ($repoInfo.parentArchived -and $null -ne $usageScan) {
+            foreach ($issue in $existingIssueForRepo) {
+                $updatedBody = Set-ActionUsageSection -body $issue.body -section $section
+                if ($updatedBody -cne $issue.body) {
+                    # Preserve edits made after the initial issues listing.
+                    $current = Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($issue.number)" -PAT $PAT
+                    if ($current.state -ne 'open') { continue }
+                    $updatedBody = Set-ActionUsageSection -body $current.body -section $section
+                    Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($issue.number)" -PAT $PAT -method PATCH -body @{ body = $updatedBody } | Out-Null
+                }
+            }
+        }
         Write-Host "Issue with title [$issueTitle] already exists"
     }
 }
@@ -166,18 +182,20 @@ function CreateIssuesForReposWithUpdates {
          [object] $reposWithUpdates,
          [string] $issuesRepository,
          [string] $PAT,
-         [string] $userName
+         [string] $userName,
+         [string[]] $usageOwners
     )
 
-    # load existing issues in the issues repo    
-    # https://api.github.com/repos/{owner}/{repo}/issues
-    $url = "https://api.github.com/repos/$issuesRepository/issues"
-    $existingIssues = CallWebRequest -url $url -userName $userName -PAT $PAT
+    $existingIssues = @(Get-OpenForkIssues -repository $issuesRepository -PAT $PAT)
 
     Write-Host "Found $($existingIssues.Count) existing issues in issues repository [$issuesRepository]"
 
-    foreach ($repo in $reposWithUpdates) {        
-        CreateIssueFor -repoInfo $repo -issuesRepository $issuesRepository -existingIssues $existingIssues -PAT $PAT -userName $userName
+    $usageScan = $null
+    if (@($reposWithUpdates | Where-Object parentArchived).Count -gt 0) {
+        $usageScan = Get-ActionUsageScan -owners $usageOwners -PAT $PAT
+    }
+    foreach ($repo in $reposWithUpdates) {
+        CreateIssueFor -repoInfo $repo -issuesRepositoryName $issuesRepository -existingIssues $existingIssues -PAT $PAT -userName $userName -usageScan $usageScan
     }
 }
 
@@ -186,7 +204,8 @@ function TestLocally {
         [string] $orgName,
         [string] $userName,
         [string] $PAT,
-        [string] $issuesRepository
+        [string] $issuesRepository,
+        [string[]] $usageOwners
     )
 
     $env:reposWithUpdates = $null
@@ -196,22 +215,28 @@ function TestLocally {
     }
 
     if ($env:reposWithUpdates.Count -gt 0) {
-        CreateIssuesForReposWithUpdates ($env:reposWithUpdates | ConvertFrom-Json) -issuesRepository $issuesRepository -userName $userName -PAT $PAT
+        CreateIssuesForReposWithUpdates ($env:reposWithUpdates | ConvertFrom-Json) -issuesRepository $issuesRepository -userName $userName -PAT $PAT -usageOwners $usageOwners
     }
 }
 
 # uncomment to test locally
 #$orgName = "rajbos"; $userName = "xxx"; $PAT = $env:GitHubPAT; $testingLocally = $true; $issuesRepository = "rajbos/github-fork-updater"
 
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+if (!$usageOwners -or $usageOwners.Count -eq 0) {
+    $usageOwners = @(if ($orgName) { $orgName } else { $userName })
+}
+
 if ($testingLocally) {
-    TestLocally -orgName $orgName -userName $userName -PAT $PAT -issuesRepository $issuesRepository
+    TestLocally -orgName $orgName -userName $userName -PAT $PAT -issuesRepository $issuesRepository -usageOwners $usageOwners
 }
 else {
     # production flow:
     $reposWithUpdates = CheckAllReposInOrg -orgName $orgName -userName $userName -PAT $PAT -issuesRepository $issuesRepository
 
     if ($reposWithUpdates.Count -gt 0) {
-        CreateIssuesForReposWithUpdates $reposWithUpdates -issuesRepository $issuesRepository -userName $userName -PAT $PAT
+        CreateIssuesForReposWithUpdates $reposWithUpdates -issuesRepository $issuesRepository -userName $userName -PAT $PAT -usageOwners $usageOwners
     }
 
     return $reposWithUpdates
