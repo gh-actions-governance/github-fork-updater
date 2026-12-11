@@ -108,11 +108,11 @@ function CallWebRequest {
 
 function GetForkCloneUrl {
     param (
-        [string] $fork,
-        [string] $PAT
+        [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$')]
+        [string] $fork
     )
     Write-Host "Generate the forkUrl for [$fork]"
-    return "https://xx:$PAT@github.com/$fork.git"
+    return "https://github.com/$fork.git"
 }
 
 function GetParentInfo {
