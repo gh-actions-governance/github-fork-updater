@@ -39,6 +39,69 @@ This workflow will run using the default `GITHUB_TOKEN`, which is enough to iter
 
 ##### Note: This workflow can be triggered manually or will run on a schedule.
 
+## Archived-parent action usage
+
+Archived-parent notices include a **Listed action usage** section. New notices include
+it immediately; subsequent runs append it to older open notices or refresh only the
+marked section, preserving the rest of the issue body. Keep the notice open to avoid
+recreation. Update-available notices are unchanged.
+
+The scan uses GitHub.com's REST repository listings and Contents API, then parses
+default-branch `.github/workflows/*.yml` and `*.yaml` with `powershell-yaml` **0.4.12**
+(installed by the check workflow; install that version yourself for local runs).
+It counts distinct consumer repositories and workflow files, not workflow executions.
+Action subpaths and all refs (tags, branches, SHAs) are grouped by repository;
+fork references and upstream references are shown separately. Repeated uses of the
+same action in one file count once. YAML comments and shell text are not counted.
+Reusable-workflow calls and indirect references through reusable workflows or composite
+actions are not followed. Other branches and repositories hidden from the token are
+not covered. Archived/disabled consumer repositories are included when accessible:
+the counts describe references, not whether those workflows currently run.
+
+By default, the scan covers only the owner already configured for the fork updater.
+For consumers in another organization, explicitly set the repository Actions variable
+`USAGE_OWNERS` to a comma-separated allowlist of owners, for example
+`product-team,platform-team`. This **replaces** the default scope; it does not discover
+other organizations or grant access. Locally, use `-usageOwners product-team,platform-team`.
+Organization listings include only repositories available to the existing token,
+including supported private/internal repositories. Personal-account listings are public
+only. There is no global public code/dependents search. Do not interpret these counts
+as all public usage across GitHub.
+
+The issue includes the UTC observation time, configured owners, successful workflow
+and repository coverage, and failed/unavailable reads. API failures (including
+permissions, rate limits, missing/hidden workflow directories, unsupported file sizes,
+malformed YAML and directory truncation) are warned about and counted as unknown,
+not silently treated as unused. If no workflow could be scanned, counts say
+**not available**. Even zero observed references does not prove no usage.
+No token or workflow permissions are added. The existing token needs Contents read
+access to each non-public consumer to include it; installations restricted to action
+repositories cannot see consumers elsewhere. Issue bodies contain aggregate counts,
+not private repository names or workflow contents; choose an appropriate issue
+repository if those aggregate counts or configured owner names are sensitive.
+
+### GitHub coverage and data residency
+
+Documentation checked **2026-12-11**:
+
+* [Repository listings](https://docs.github.com/en/rest/repos/repos#list-organization-repositories)
+  and [Contents API](https://docs.github.com/en/rest/repos/contents#get-repository-content)
+  are permission-scoped sources, not a global usage inventory. The Contents API
+  limits directory listings to 1,000 entries and base64 content to files up to 1 MB;
+  this scan reports unavailable coverage rather than assuming zero.
+* [REST code search](https://docs.github.com/en/rest/search/search#search-code)
+  requires authentication, caps results at 1,000 and can return incomplete results.
+  This scan avoids those search-index limitations by reading configured repositories.
+* [Dependency insights](https://docs.github.com/en/enterprise-cloud@latest/organizations/collaborating-with-groups-in-organizations/viewing-insights-for-dependencies-in-your-organization)
+  is in maintenance mode, excludes private dependencies and is unavailable at the
+  organization/enterprise level on GHE.com. The repository-level dependency graph
+  remains available. This is **not** a blanket restriction on internal usage scanning
+  for Enterprise Managed Users.
+* [Data residency feature overview](https://docs.github.com/en/enterprise-cloud@latest/admin/data-residency/feature-overview-for-github-enterprise-cloud-with-data-residency)
+  requires API calls to the enterprise's dedicated GHE.com URL. Like the existing
+  updater, this implementation targets GitHub.com only; it does not scan GHE.com
+  or claim that GitHub.com credentials/counts cover a data-resident enterprise.
+
 # update-workflow.yml
 The issues will have links for you to review all incoming changes from the parent repository. Please go through all those changes and review if you want to pull in the changes. Especially for GitHub Actions you use, it is very important to review the changes: otherwise you are updating code from the internet that will run in your own workflows 😱. Read more info [here](https://devopsjournal.io/blog/2021/12/11/GitHub-Actions-Maturity-Levels).
 

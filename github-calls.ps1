@@ -1,6 +1,85 @@
 
 # placeholder for caching headers
 $CentralHeaders
+function Invoke-GitHubApi {
+    param (
+        [string] $path,
+        [string] $PAT,
+        [ValidateSet('GET', 'PATCH')]
+        [string] $method = 'GET',
+        [object] $body
+    )
+
+    if ($path -notmatch '^/(users|orgs|repos)/') {
+        throw "Unsupported GitHub API path"
+    }
+    $parameters = @{
+        Uri = "https://api.github.com$path"
+        Headers = @{ Authorization = "Bearer $PAT"; Accept = 'application/vnd.github+json' }
+        Method = $method
+        ErrorAction = 'Stop'
+    }
+    if ($PSBoundParameters.ContainsKey('body')) {
+        $parameters.ContentType = 'application/json; charset=utf-8'
+        $parameters.Body = [System.Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Depth 20))
+    }
+    try {
+        Invoke-RestMethod @parameters
+    }
+    catch {
+        $response = $_.Exception.Response
+        $exhausted = $response -and $response.Headers.Contains('X-RateLimit-Remaining') -and
+            (@($response.Headers.GetValues('X-RateLimit-Remaining'))[0] -eq '0')
+        if ([int]$response.StatusCode -in 401, 429 -or $exhausted) {
+            $_.Exception.Data['StopUsageScan'] = $true
+        }
+        throw
+    }
+}
+
+function Get-UsageRepositories {
+    param (
+        [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9-]*$')]
+        [string] $owner,
+        [string] $PAT
+    )
+
+    $account = Invoke-GitHubApi -path "/users/$owner" -PAT $PAT
+    if ($account.type -eq 'Organization') {
+        $route = "/orgs/$owner/repos?type=all"
+    }
+    elseif ($account.type -eq 'User') {
+        # This endpoint lists public personal repositories, not private ones.
+        $route = "/users/$owner/repos?type=owner"
+    }
+    else {
+        throw "Unrecognized account type for usage owner [$owner]"
+    }
+    for ($page = 1; ; $page++) {
+        $repositories = @(Invoke-GitHubApi -path "$route&per_page=100&page=$page" -PAT $PAT)
+        foreach ($repository in $repositories) {
+            if ($repository.full_name -notmatch "^(?i:$([regex]::Escape($owner)))/[A-Za-z0-9_.-]+$") {
+                throw "Repository listing returned an unexpected owner or repository"
+            }
+            $repository
+        }
+        if ($repositories.Count -lt 100) { break }
+    }
+}
+
+function Get-OpenForkIssues {
+    param (
+        [string] $repository,
+        [string] $PAT
+    )
+
+    for ($page = 1; ; $page++) {
+        $issues = @(Invoke-GitHubApi -path "/repos/$repository/issues?state=open&per_page=100&page=$page" -PAT $PAT)
+        $issues | Where-Object { !$_.pull_request }
+        if ($issues.Count -lt 100) { break }
+    }
+}
+
 function Get-Headers {
     param (        
         [string] $userName,

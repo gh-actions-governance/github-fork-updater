@@ -2,8 +2,300 @@
 BeforeAll {
     # Import the script containing the function to test
     . $PSScriptRoot\..\library.ps1
+    . $PSScriptRoot\..\updater.ps1
+    Import-Module powershell-yaml -RequiredVersion 0.4.12 -ErrorAction Stop
     # set logging to debug  
     $DebugPreference = "Continue"
+}
+
+Describe "Action usage parsing" {
+    It "reads real YAML steps including flow syntax, aliases, quoted values, subpaths and refs" {
+        $yaml = @'
+jobs:
+  test:
+    steps:
+      - &action { uses: 'Example/Action/sub/path@refs/tags/v1' }
+      - *action
+      - uses: example/action@123abc
+      - uses: example/action-extra@main
+      - uses: other/action@v1
+      - uses: ./local
+      - uses: docker://alpine:3
+      - run: |
+          uses: false/positive@v1
+  reusable:
+    uses: example/workflow/.github/workflows/test.yml@main
+'@
+        $found = @(Get-WorkflowActionReferences -content $yaml)
+        @($found | Where-Object { $_ -eq 'example/action' }).Count | Should -Be 3
+        $found | Should -Contain 'example/action-extra'
+        $found | Should -Contain 'other/action'
+        $found | Should -Not -Contain 'false/positive'
+        $found | Should -Not -Contain 'example/workflow'
+        $found.Count | Should -Be 5
+    }
+
+    It "rejects malformed YAML instead of reporting zero" {
+        { Get-WorkflowActionReferences -content 'jobs: [' } | Should -Throw
+    }
+}
+
+Describe "Action usage API boundaries" {
+    It "paginates organization repositories and never broadens the owner" {
+        Mock Invoke-GitHubApi {
+            if ($path -eq '/users/consumers') { return @{ type = 'Organization' } }
+            if ($path -like '*page=1') {
+                return @(1..100 | ForEach-Object { @{ full_name = "consumers/repo$_" } })
+            }
+            if ($path -like '*page=2') { return @{ full_name = 'consumers/last' } }
+            throw "Unexpected request $path"
+        }
+        @(Get-UsageRepositories -owner consumers -PAT fake).Count | Should -Be 101
+        Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter {
+            $path -eq '/orgs/consumers/repos?type=all&per_page=100&page=2'
+        }
+    }
+
+    It "uses a public-only listing for personal accounts" {
+        Mock Invoke-GitHubApi {
+            if ($path -eq '/users/person') { return @{ type = 'User' } }
+            return @()
+        }
+        Get-UsageRepositories -owner person -PAT fake
+        Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter {
+            $path -eq '/users/person/repos?type=owner&per_page=100&page=1'
+        }
+    }
+
+    It "rejects owners that could change the request scope" {
+        { Get-UsageRepositories -owner '../unrelated' -PAT fake } | Should -Throw
+    }
+
+    It "rejects repositories outside the configured owner" {
+        Mock Invoke-GitHubApi {
+            if ($path -eq '/users/consumers') { return @{ type = 'Organization' } }
+            return @{ full_name = 'unrelated/repo' }
+        }
+        { Get-UsageRepositories -owner consumers -PAT fake } | Should -Throw
+    }
+
+    It "paginates issues and excludes pull requests to preserve issue deduplication" {
+        Mock Invoke-GitHubApi {
+            if ($path -like '*page=1') { return @(1..100 | ForEach-Object { @{ number = $_; pull_request = @{} } }) }
+            return @{ number = 101; title = 'archived' }
+        }
+        $found = @(Get-OpenForkIssues -repository owners/notices -PAT fake)
+        $found.Count | Should -Be 1
+        $found[0].number | Should -Be 101
+    }
+
+    It "propagates issue-listing errors instead of creating duplicates" {
+        Mock Invoke-GitHubApi { throw '403' }
+        { Get-OpenForkIssues -repository owners/notices -PAT fake } | Should -Throw
+    }
+
+    It "sends PATCH bodies without altering user backslashes or dollar signs" {
+        Mock Invoke-RestMethod {
+            param($Body)
+            $decoded = [Text.Encoding]::UTF8.GetString($Body) | ConvertFrom-Json
+            $decoded.body | Should -Be 'Keep C:\notes\file and $1'
+        }
+        Invoke-GitHubApi -path '/repos/owner/notices/issues/1' -PAT fake -method PATCH -body @{ body = 'Keep C:\notes\file and $1' }
+        Should -Invoke Invoke-RestMethod -Times 1 -Exactly
+    }
+
+    It "marks rate-limited requests to stop further scanning" {
+        Mock Invoke-RestMethod {
+            $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::Forbidden)
+            $response.Headers.Add('X-RateLimit-Remaining', '0')
+            throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('rate limited', $response)
+        }
+        try {
+            Invoke-GitHubApi -path '/users/consumers' -PAT fake
+            throw 'Expected request to fail'
+        }
+        catch {
+            $_.Exception.Data['StopUsageScan'] | Should -BeTrue
+        }
+    }
+}
+
+Describe "Action usage scanning" {
+    BeforeEach {
+        Mock Get-UsageRepositories {
+            @(
+                @{ full_name = 'consumers/public'; visibility = 'public'; private = $false }
+                @{ full_name = 'consumers/internal'; visibility = 'internal'; private = $true }
+            )
+        }
+        Mock Invoke-GitHubApi {
+            if ($path -like '*/contents/.github/workflows') {
+                return @(
+                    @{ type = 'file'; name = 'ci.yaml'; path = '.github/workflows/ci.yaml' }
+                    @{ type = 'file'; name = 'readme.md'; path = '.github/workflows/readme.md' }
+                )
+            }
+            $yaml = "jobs:`n  test:`n    steps:`n      - uses: forks/action/path@main`n      - uses: forks/action@sha`n      - uses: upstream/action@v1"
+            return @{ encoding = 'base64'; content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($yaml)) }
+        }
+    }
+
+    It "scans once per owner, separates visibility and counts a workflow only once per target" {
+        $scan = Get-ActionUsageScan -owners consumers,consumers -PAT fake
+        $scan.repositories | Should -Be 2
+        $scan.workflows | Should -Be 2
+        $scan.references.Count | Should -Be 4
+        $scan.failures | Should -Be 0
+        $text = Get-ActionUsageMessage -scan $scan -fork forks/action -parentUrl https://github.com/upstream/action
+        $text | Should -Match '\| forks/action \| 1 \| 1 \| 2 \|'
+        $text | Should -Match '\| upstream/action \| 1 \| 1 \| 2 \|'
+        Should -Invoke Get-UsageRepositories -Times 1 -Exactly
+    }
+
+    It "reports inaccessible directories as unknown rather than unused" {
+        Mock Invoke-GitHubApi { throw '404' }
+        $scan = Get-ActionUsageScan -owners consumers -PAT fake -WarningAction SilentlyContinue
+        $scan.failures | Should -Be 2
+        $text = Get-ActionUsageMessage -scan $scan -fork forks/action
+        $text | Should -Match '\| forks/action \| not available \| not available \| not available \|'
+        $text | Should -Not -Match '\| 0 \| 0 \| 0 \|'
+    }
+
+    It "preserves successful observations when another workflow fails to load" {
+        Mock Invoke-GitHubApi { throw '403' } -ParameterFilter { $path -like '/repos/consumers/internal/*' }
+        $scan = Get-ActionUsageScan -owners consumers -PAT fake -WarningAction SilentlyContinue
+        $scan.workflows | Should -Be 1
+        $scan.failures | Should -Be 1
+        $scan.references.Count | Should -Be 2
+    }
+
+    It "reports a failed owner listing explicitly" {
+        Mock Get-UsageRepositories { throw 'rate limited' }
+        $scan = Get-ActionUsageScan -owners consumers -PAT fake -WarningAction SilentlyContinue
+        $scan.failures | Should -Be 1
+        $scan.repositories | Should -Be 0
+    }
+
+    It "stops rather than flooding the API after authentication failure or rate exhaustion" {
+        Mock Invoke-GitHubApi {
+            $exception = [System.Exception]::new('rate limited')
+            $exception.Data['StopUsageScan'] = $true
+            throw $exception
+        }
+        $scan = Get-ActionUsageScan -owners consumers -PAT fake -WarningAction SilentlyContinue
+        $scan.failures | Should -Be 1
+        Should -Invoke Invoke-GitHubApi -Times 1 -Exactly
+    }
+
+    It "reports invalid workflow YAML as failed coverage" {
+        Mock Invoke-GitHubApi {
+            @{ encoding = 'base64'; content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('jobs: [')) }
+        } -ParameterFilter { $path -like '*/ci.yaml' }
+        $scan = Get-ActionUsageScan -owners consumers -PAT fake -WarningAction SilentlyContinue
+        $scan.failures | Should -Be 2
+        $scan.workflows | Should -Be 0
+    }
+
+    It "does not silently accept the Contents API directory cap" {
+        Mock Invoke-GitHubApi { @(1..1000 | ForEach-Object { @{ type = 'file'; name = "$_.yml" } }) }
+        $scan = Get-ActionUsageScan -owners consumers -PAT fake -WarningAction SilentlyContinue
+        $scan.failures | Should -Be 2
+        $scan.workflows | Should -Be 0
+    }
+
+    It "does not silently treat missing parser dependencies as zero usage" {
+        Mock Import-Module { throw 'missing' }
+        $scan = Get-ActionUsageScan -owners consumers -PAT fake -WarningAction SilentlyContinue
+        $scan.failures | Should -Be 1
+        Should -Invoke Get-UsageRepositories -Times 0 -Exactly
+    }
+}
+
+Describe "Action usage archived notices" {
+    BeforeEach {
+        $script:repoInfo = @{ repoName = 'forks/action'; parentArchived = $true; parentUrl = 'https://github.com/upstream/action' }
+        $script:scan = @{ date = '2026-12-11 UTC'; owners = @('consumers'); repositories = 1; workflows = 1; failures = 0; references = @() }
+        $script:title = 'Parent repository for [forks/action] is archived'
+        Mock CreateNewIssueForRepo {}
+        Mock Invoke-GitHubApi {}
+    }
+
+    It "adds usage to a new archived notice" {
+        CreateIssueFor -repoInfo $repoInfo -issuesRepositoryName owners/notices -existingIssues @() -PAT fake -usageScan $scan
+        Should -Invoke CreateNewIssueForRepo -Times 1 -Exactly -ParameterFilter {
+            $issuesRepositoryName -eq 'owners/notices' -and $labels -eq 'parent-archived' -and
+            $body -match 'Leave this issue open' -and $body -match 'Listed action usage'
+        }
+    }
+
+    It "upgrades a legacy notice without overwriting user-written content or creating a duplicate" {
+        $issue = @{ number = 7; title = $title; state = 'open'; body = 'My notes: C:\notes $1' }
+        Mock Invoke-GitHubApi { $issue } -ParameterFilter { $method -ne 'PATCH' }
+        CreateIssueFor -repoInfo $repoInfo -issuesRepositoryName owners/notices -existingIssues @($issue) -PAT fake -usageScan $scan
+        Should -Invoke CreateNewIssueForRepo -Times 0 -Exactly
+        Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter {
+            $method -eq 'PATCH' -and $body.body.StartsWith('My notes: C:\notes $1') -and $body.body -match 'Listed action usage'
+        }
+    }
+
+    It "replaces only the managed section and is idempotent for the same scan" {
+        $section = Get-ActionUsageMessage -scan $scan -fork forks/action
+        $original = "Before`r`n<!-- fork-updater:action-usage:start -->old<!-- fork-updater:action-usage:end -->`r`nAfter"
+        $updated = Set-ActionUsageSection -body $original -section $section
+        $updated | Should -Be ("Before`r`n" + $section + "`r`nAfter")
+        Set-ActionUsageSection -body $updated -section $section | Should -Be $updated
+    }
+
+    It "preserves user content added after the issues listing" {
+        $listed = @{ number = 7; title = $title; body = 'Old notes' }
+        Mock Invoke-GitHubApi { @{ state = 'open'; body = 'New notes' } } -ParameterFilter { $method -ne 'PATCH' }
+        CreateIssueFor -repoInfo $repoInfo -issuesRepositoryName owners/notices -existingIssues @($listed) -PAT fake -usageScan $scan
+        Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter {
+            $method -eq 'PATCH' -and $body.body.StartsWith('New notes')
+        }
+    }
+
+    It "refuses malformed usage markers instead of deleting user content" {
+        { Set-ActionUsageSection -body 'Notes <!-- fork-updater:action-usage:start --> Keep this' -section 'new' } | Should -Throw '*refusing to overwrite*'
+    }
+
+    It "does not patch an issue closed after the listing" {
+        $listed = @{ number = 7; title = $title; body = 'notes' }
+        Mock Invoke-GitHubApi { @{ state = 'closed'; body = 'notes' } } -ParameterFilter { $method -ne 'PATCH' }
+        CreateIssueFor -repoInfo $repoInfo -issuesRepositoryName owners/notices -existingIssues @($listed) -PAT fake -usageScan $scan
+        Should -Invoke Invoke-GitHubApi -Times 0 -Exactly -ParameterFilter { $method -eq 'PATCH' }
+    }
+
+    It "leaves existing update-available notices unchanged" {
+        $repoInfo.parentArchived = $false
+        $issue = @{ number = 7; title = 'Parent repository for [forks/action] has updates available'; body = 'untouched' }
+        CreateIssueFor -repoInfo $repoInfo -issuesRepositoryName owners/notices -existingIssues @($issue) -PAT fake -usageScan $scan
+        Should -Invoke Invoke-GitHubApi -Times 0 -Exactly
+        Should -Invoke CreateNewIssueForRepo -Times 0 -Exactly
+    }
+
+    It "aborts if issue listing fails before scanning or writing" {
+        Mock Get-OpenForkIssues { throw '403' }
+        Mock Get-ActionUsageScan {}
+        { CreateIssuesForReposWithUpdates -reposWithUpdates @($repoInfo) -issuesRepository owners/notices -PAT fake -usageOwners consumers } | Should -Throw
+        Should -Invoke Get-ActionUsageScan -Times 0 -Exactly
+        Should -Invoke CreateNewIssueForRepo -Times 0 -Exactly
+    }
+
+    It "scans only once for multiple archived notices" {
+        Mock Get-OpenForkIssues { @() }
+        Mock Get-ActionUsageScan { $scan }
+        CreateIssuesForReposWithUpdates -reposWithUpdates @($repoInfo, $repoInfo) -issuesRepository owners/notices -PAT fake -usageOwners consumers
+        Should -Invoke Get-ActionUsageScan -Times 1 -Exactly -ParameterFilter { $owners -contains 'consumers' }
+    }
+
+    It "does not scan consumers for ordinary update notices" {
+        $repoInfo.parentArchived = $false
+        Mock Get-OpenForkIssues { @() }
+        Mock Get-ActionUsageScan {}
+        CreateIssuesForReposWithUpdates -reposWithUpdates @($repoInfo) -issuesRepository owners/notices -PAT fake -usageOwners consumers
+        Should -Invoke Get-ActionUsageScan -Times 0 -Exactly
+    }
 }
 
 AfterAll {
