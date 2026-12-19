@@ -10,7 +10,7 @@ function Invoke-GitHubApi {
         [object] $body
     )
 
-    if ($path -notmatch '^/(users|orgs|repos)/') {
+    if ($path -notmatch '^/(users|orgs|repos|repositories)/') {
         throw "Unsupported GitHub API path"
     }
     $parameters = @{
@@ -23,18 +23,32 @@ function Invoke-GitHubApi {
         $parameters.ContentType = 'application/json; charset=utf-8'
         $parameters.Body = [System.Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Depth 20))
     }
-    try {
-        Invoke-RestMethod @parameters
-    }
-    catch {
-        $response = $_.Exception.Response
-        $exhausted = $response -and $response.Headers.Contains('X-RateLimit-Remaining') -and
-            (@($response.Headers.GetValues('X-RateLimit-Remaining'))[0] -eq '0')
-        $rateLimited = $_.ErrorDetails.Message -match '(?i)rate limit'
-        if ([int]$response.StatusCode -eq 401 -or [int]$response.StatusCode -eq 429 -or $exhausted -or $rateLimited) {
-            $_.Exception.Data['StopUsageScan'] = $true
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            return Invoke-RestMethod @parameters
         }
-        throw
+        catch {
+            $response = $_.Exception.Response
+            $statusCode = if ($null -ne $response -and $null -ne $response.StatusCode) {
+                [int]$response.StatusCode
+            }
+            else {
+                $null
+            }
+            $exhausted = $response -and $response.Headers.Contains('X-RateLimit-Remaining') -and
+                (@($response.Headers.GetValues('X-RateLimit-Remaining'))[0] -eq '0')
+            $rateLimited = $_.ErrorDetails.Message -match '(?i)rate limit'
+            if ($statusCode -eq 401 -or $statusCode -eq 429 -or $exhausted -or $rateLimited) {
+                $_.Exception.Data['StopUsageScan'] = $true
+            }
+
+            $transientFailure = $null -eq $statusCode -or ($statusCode -ge 500 -and $statusCode -le 599)
+            if ($method -eq 'GET' -and $transientFailure -and !$exhausted -and !$rateLimited -and $attempt -lt 3) {
+                Start-Sleep -Seconds $attempt
+                continue
+            }
+            throw
+        }
     }
 }
 
@@ -46,7 +60,11 @@ function Get-GitHubApiErrorDetail {
         $statusCode = [int]$ErrorRecord.Exception.Response.StatusCode
     }
 
-    $category = switch ($statusCode) {
+    $category = if ($null -eq $statusCode -or ($statusCode -ge 500 -and $statusCode -le 599)) {
+        'transient_failure'
+    }
+    else {
+        switch ($statusCode) {
         401 { 'permission_denied'; break }
         403 {
             if ($ErrorRecord.Exception.Data['StopUsageScan']) { 'rate_limited' } else { 'permission_denied' }
@@ -55,6 +73,7 @@ function Get-GitHubApiErrorDetail {
         404 { 'not_found'; break }
         429 { 'rate_limited'; break }
         default { 'request_failed' }
+        }
     }
     $statusText = if ($null -eq $statusCode) { 'without an HTTP status' } else { "with HTTP status [$statusCode]" }
 
@@ -71,26 +90,25 @@ function GetCanonicalParent {
         [string] $PAT
     )
 
-    if ($null -eq $parent -or !$parent.id -or
-        $parent.full_name -notmatch '^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$') {
+    if ($null -eq $parent -or [string]$parent.id -notmatch '^\d+$') {
         return [PSCustomObject]@{
             resolved = $false
             status = 'invalid_parent_metadata'
             httpStatus = $null
-            message = 'The fork API response did not contain a valid parent repository name and stable ID.'
+            message = 'The fork API response did not contain a valid stable parent repository ID.'
             repository = $null
         }
     }
 
     try {
-        $repository = Invoke-GitHubApi -path "/repos/$($parent.full_name)" -PAT $PAT
+        $repository = Invoke-GitHubApi -path "/repositories/$($parent.id)" -PAT $PAT
     }
     catch {
         $failure = Get-GitHubApiErrorDetail -ErrorRecord $_
         $status = if ($failure.category -eq 'not_found') { 'unavailable_or_inaccessible' } else { $failure.category }
         $message = $failure.message
         if ($status -eq 'unavailable_or_inaccessible') {
-            $message = 'GitHub returned 404 for the reported parent. It may have been deleted, moved without a usable redirect, or hidden because the token lacks access.'
+            $message = "GitHub returned 404 for the fork's recorded parent repository ID. It may have been deleted or hidden because the token lacks access."
         }
         return [PSCustomObject]@{
             resolved = $false
@@ -116,7 +134,18 @@ function GetCanonicalParent {
             resolved = $false
             status = 'identity_mismatch'
             httpStatus = $null
-            message = "The reported parent name [$($parent.full_name)] now resolves to repository ID [$($repository.id)], not the fork's recorded parent ID [$($parent.id)]. The replacement name was not trusted."
+            message = "The recorded parent repository ID [$($parent.id)] resolved to repository ID [$($repository.id)]. The mismatched repository was not trusted."
+            repository = $repository
+        }
+    }
+
+    if ($repository.full_name -notmatch '^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$' -or
+        $repository.html_url -cne "https://github.com/$($repository.full_name)") {
+        return [PSCustomObject]@{
+            resolved = $false
+            status = 'invalid_repository_response'
+            httpStatus = $null
+            message = 'The stable-ID lookup did not return a canonical GitHub repository URL.'
             repository = $repository
         }
     }
@@ -293,11 +322,11 @@ function CallWebRequest {
         $bodyContent = ($body | ConvertTo-Json) -replace '\\', '\'
         $result = Invoke-WebRequest -Uri $url -Headers $Headers -Method $verbToUse -Body $bodyContent -ErrorAction Stop -ContentType "application/json"
         
-        Write-Host "  StatusCode: $($result.StatusCode)"
-        Write-Host "  RateLimit-Limit: $($result.Headers["X-RateLimit-Limit"])"
-        Write-Host "  RateLimit-Remaining: $($result.Headers["X-RateLimit-Remaining"])"
-        Write-Host "  RateLimit-Reset: $($result.Headers["X-RateLimit-Reset"])"
-        Write-Host "  RateLimit-Used: $($result.Headers["x-ratelimit-used"])"
+        Write-Information -InformationAction Continue "  StatusCode: $($result.StatusCode)"
+        Write-Information -InformationAction Continue "  RateLimit-Limit: $($result.Headers["X-RateLimit-Limit"])"
+        Write-Information -InformationAction Continue "  RateLimit-Remaining: $($result.Headers["X-RateLimit-Remaining"])"
+        Write-Information -InformationAction Continue "  RateLimit-Reset: $($result.Headers["X-RateLimit-Reset"])"
+        Write-Information -InformationAction Continue "  RateLimit-Used: $($result.Headers["x-ratelimit-used"])"
 
         # convert the response json content
         $info = ($result.Content | ConvertFrom-Json)
@@ -314,13 +343,13 @@ function CallWebRequest {
 
                     # $currentResultCount = $currentResultCount + $info.Count
                     # if ($maxResultCount -ne 0) {
-                    #     Write-Host "Loading next page of data, where at [$($currentResultCount)] of max [$maxResultCount]"
+                    #     Write-Information -InformationAction Continue "Loading next page of data, where at [$($currentResultCount)] of max [$maxResultCount]"
                     # }
                     # # and get the results
                     # if ($maxResultCount -ne 0) {
                     #     # check if we need to stop getting more pages
                     #     if ($currentResultCount -gt $maxResultCount) {
-                    #         Write-Host "Stopping with [$($currentResultCount)] results, which is more then the max result count [$maxResultCount]"
+                    #         Write-Information -InformationAction Continue "Stopping with [$($currentResultCount)] results, which is more then the max result count [$maxResultCount]"
                     #         return $response
                     #     }
                     # }
@@ -334,17 +363,17 @@ function CallWebRequest {
 
     }
     catch {
-        Write-Host "Error calling api at [$url]: $($_.Exception)"
-        Write-Host "  StatusCode: $($_.Exception.Response.StatusCode)"
+        Write-Information -InformationAction Continue "Error calling api at [$url]: $($_.Exception)"
+        Write-Information -InformationAction Continue "  StatusCode: $($_.Exception.Response.StatusCode)"
         if ($_.Exception.Response.Headers) {
-            Write-Host "  RateLimit-Limit: $($_.Exception.Response.Headers.GetValues("X-RateLimit-Limit"))"
-            Write-Host "  RateLimit-Remaining: $($_.Exception.Response.Headers.GetValues("X-RateLimit-Remaining"))"
-            Write-Host "  RateLimit-Reset: $($_.Exception.Response.Headers.GetValues("X-RateLimit-Reset"))"
-            Write-Host "  RateLimit-Used: $($_.Exception.Response.Headers.GetValues("x-ratelimit-used"))"
+            Write-Information -InformationAction Continue "  RateLimit-Limit: $($_.Exception.Response.Headers.GetValues("X-RateLimit-Limit"))"
+            Write-Information -InformationAction Continue "  RateLimit-Remaining: $($_.Exception.Response.Headers.GetValues("X-RateLimit-Remaining"))"
+            Write-Information -InformationAction Continue "  RateLimit-Reset: $($_.Exception.Response.Headers.GetValues("X-RateLimit-Reset"))"
+            Write-Information -InformationAction Continue "  RateLimit-Used: $($_.Exception.Response.Headers.GetValues("x-ratelimit-used"))"
         }
 
         $messageData = $_.ErrorDetails.Message | ConvertFrom-Json
-        Write-Host "$($_.ErrorDetails.Message)"
+        Write-Information -InformationAction Continue "$($_.ErrorDetails.Message)"
         if ($messageData.message.StartsWith("API rate limit exceeded")) {
             Write-Error "Rate limit exceeded. Halting execution"
             throw
@@ -355,7 +384,7 @@ function CallWebRequest {
             return $messageData.documentation_url
         }
         
-        Write-Host "$messageData"
+        Write-Information -InformationAction Continue "$messageData"
     }
 
     return $info
@@ -366,7 +395,7 @@ function GetForkCloneUrl {
         [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$')]
         [string] $fork
     )
-    Write-Host "Generate the forkUrl for [$fork]"
+    Write-Information -InformationAction Continue "Generate the forkUrl for [$fork]"
     return "https://github.com/$fork.git"
 }
 
@@ -376,17 +405,31 @@ function GetParentInfo {
         [string] $PAT
     )
 
-    $repoUrl = "https://api.github.com/repos/$fork"
-    $info = CallWebRequest -url $repoUrl -userName $userName -PAT $PAT
+    $info = Invoke-GitHubApi -path "/repos/$fork" -PAT $PAT
 
     if ($false -eq $info.fork) {
-        Write-Error "Repo [$fork] is not a fork"
-        throw
+        throw "Repo [$fork] is not a fork."
+    }
+    if ($null -eq $info.parent) {
+        throw "Repo [$fork] does not have a recorded parent repository."
+    }
+
+    $parentResolution = GetCanonicalParent -parent $info.parent -PAT $PAT
+    if (!$parentResolution.resolved) {
+        throw "Refusing to update fork [$fork]: its recorded upstream could not be verified ($($parentResolution.status)): $($parentResolution.message)"
+    }
+
+    $parent = $parentResolution.repository
+    if ([string]::IsNullOrWhiteSpace($info.default_branch) -or
+        [string]::IsNullOrWhiteSpace($parent.default_branch)) {
+        throw "Refusing to update fork [$fork]: a default branch is missing."
     }
 
     return [PSCustomObject]@{
-        parentUrl = $info.parent.html_url
-        parentDefaultBranch = $info.parent.default_branch
+        parentId = $parent.id
+        parentUrl = $parent.html_url
+        forkDefaultBranch = $info.default_branch
+        parentDefaultBranch = $parent.default_branch
     }
 
 }
@@ -437,10 +480,10 @@ function CloseIssue {
         state = "closed"
     }
 
-    Write-Host "Closing issue with number [$number] in repository [$issuesRepositoryName]"
+    Write-Information -InformationAction Continue "Closing issue with number [$number] in repository [$issuesRepositoryName]"
     $result = CallWebRequest -url $url -verbToUse "POST" -body $data -PAT $PAT -userName $userName
 
-    Write-Host "Issue has been closed and can be found at this url: ($($result.html_url))"
+    Write-Information -InformationAction Continue "Issue has been closed and can be found at this url: ($($result.html_url))"
 }
 
 
@@ -468,8 +511,8 @@ function CreateNewIssueForRepo {
         labels = $labelsArray
     }
 
-    Write-Host "Creating a new issue with title [$title] in repository [$issuesRepositoryName]"
+    Write-Information -InformationAction Continue "Creating a new issue with title [$title] in repository [$issuesRepositoryName]"
     $result = CallWebRequest -url $url -verbToUse "POST" -body $data -PAT $PAT -userName $userName
 
-    Write-Host "Issue has been created and can be found at this url: ($($result.html_url))"
+    Write-Information -InformationAction Continue "Issue has been created and can be found at this url: ($($result.html_url))"
 }

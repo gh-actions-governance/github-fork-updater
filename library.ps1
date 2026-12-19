@@ -181,7 +181,7 @@ function FindAllRepos {
         $info = CallWebRequest -url $url -userName $userName -PAT $PAT
     }
 
-    Write-Host "Found [$($info.Count)] repositories in [$actionsLocation]"
+    Write-Information -InformationAction Continue "Found [$($info.Count)] repositories in [$actionsLocation]"
     Write-Debug "info.GetType: [$($info.GetType())]"
     return $info
 }

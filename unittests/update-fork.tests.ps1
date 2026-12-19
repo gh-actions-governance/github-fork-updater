@@ -76,8 +76,10 @@ Describe "Fork Git authentication" {
         Mock Set-Location {}
         Mock GetParentInfo {
             [PSCustomObject]@{
+                parentId = 22
                 parentUrl = "https://github.com/example/upstream"
                 parentDefaultBranch = "main"
+                forkDefaultBranch = "main"
             }
         }
         $output = UpdateFork -fork "example/fork" -PAT $script:token *>&1
@@ -91,6 +93,62 @@ Describe "Fork Git authentication" {
         $upstreamFetch = @($script:gitCalls | Where-Object { $_.Arguments -contains "fetch" })
         $upstreamFetch.Count | Should -Be 1
         $upstreamFetch[0].Header | Should -BeNullOrEmpty
+    }
+
+    It "merges the upstream branch into the fork default branch" {
+        Mock New-Item {}
+        Mock Set-Location {}
+        Mock GetParentInfo {
+            [PSCustomObject]@{
+                parentId = 22
+                parentUrl = "https://github.com/example/upstream"
+                parentDefaultBranch = "main"
+                forkDefaultBranch = "develop"
+            }
+        }
+
+        UpdateFork -fork "example/fork" -PAT $script:token | Out-Null
+        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) | Should -Contain "remote add github https://github.com/example/upstream"
+        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) | Should -Contain "fetch github main --tags --force"
+        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) | Should -Contain "checkout develop"
+        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) | Should -Contain "merge github/main --ff"
+        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) -join "`n" | Should -Match 'push origin develop --tags --force$'
+    }
+
+    It "resolves the fork parent by recorded ID before setting the upstream remote" {
+        Mock Invoke-GitHubApi {
+            if ($path -eq "/repos/example/fork") {
+                return @{
+                    fork = $true
+                    default_branch = "develop"
+                    parent = @{ id = 22; full_name = "old-owner/fork" }
+                }
+            }
+            if ($path -eq "/repositories/22") {
+                return @{
+                    id = 22
+                    full_name = "new-owner/upstream"
+                    html_url = "https://github.com/new-owner/upstream"
+                    default_branch = "main"
+                }
+            }
+            throw "Unexpected GitHub API path [$path]"
+        }
+
+        $parent = GetParentInfo -fork "example/fork" -PAT $script:token
+        $parent.parentId | Should -Be 22
+        $parent.parentUrl | Should -Be "https://github.com/new-owner/upstream"
+        $parent.forkDefaultBranch | Should -Be "develop"
+        $parent.parentDefaultBranch | Should -Be "main"
+        Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter { $path -eq "/repositories/22" }
+    }
+
+    It "does not fetch an upstream that fails stable-ID verification" {
+        Mock New-Item {}
+        Mock Set-Location {}
+        Mock GetParentInfo { throw "upstream ID could not be verified" }
+        { UpdateFork -fork "example/fork" -PAT $script:token } | Should -Throw "*could not be verified*"
+        Should -Invoke git -Times 0 -Exactly -ParameterFilter { $args -contains "fetch" }
     }
 
     It "uses a transient header only for the matching fork in real Git" {

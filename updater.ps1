@@ -139,7 +139,7 @@ function FindRepoOrigin {
         Write-Warning "Could not compare [$($info.full_name)] with upstream [$($parent.full_name)]: $($comparison.message)"
     }
     else {
-        Write-Host "Compared fork branch [$forkDefaultBranch] with upstream branch [$parentDefaultBranch]: upstream is ahead by [$($comparison.aheadBy)] and behind by [$($comparison.behindBy)] commits"
+        Write-Information "Compared fork branch [$forkDefaultBranch] with upstream branch [$parentDefaultBranch]: upstream is ahead by [$($comparison.aheadBy)] and behind by [$($comparison.behindBy)] commits" -InformationAction Continue
     }
     if ($parentMoved) {
         Write-Warning "The fork reports upstream [$($info.parent.full_name)], which resolves by repository ID [$($parent.id)] to canonical upstream [$($parent.full_name)]"
@@ -187,7 +187,7 @@ function GetParentHasUpdatesAvailable {
         throw "Cannot determine whether fork [$($parent.repoName)] has upstream updates: [$($parent.upstreamStatus)] $($parent.upstreamMessage)"
     }
 
-    Write-Host "The repo is forked and the fork is from [$($parent.parentUrl)]"
+    Write-Information "The repo is forked and the fork is from [$($parent.parentUrl)]" -InformationAction Continue
     return $parent.updateAvailable
 }
 
@@ -200,37 +200,51 @@ function CheckAllReposInOrg {
         [string] $issuesRepository
     )
 
-    Write-Host "Running a check on all repositories inside of organization [$orgName] with user [$userName] and a PAT that has length [$($PAT.Length)]"
+    Write-Information -InformationAction Continue "Running a check on all repositories inside of organization [$orgName] with user [$userName] and a PAT that has length [$($PAT.Length)]"
 
     $repos = FindAllRepos -orgName $orgName -userName $userName -PAT $PAT
 
-    # create hastable
-    $reposWithUpdates = @()
+    $checkedForks = @()
 
     foreach ($repo in $repos) {
-        if ($repo.fork -and !$repo.archived -and !$repo.disabled) {
-            Write-Host "Checking repository [$($repo.full_name)]"
+        if ($repo.fork -and !$repo.disabled) {
+            Write-Information "Checking repository [$($repo.full_name)]" -InformationAction Continue
             
             $repoInfo = FindRepoOrigin -repoUrl $repo.url -userName $userName -PAT $PAT
-            if ($repoInfo.updateAvailable -or $repoInfo.parentArchived -or $repoInfo.parentMoved -or
-                !$repoInfo.upstreamResolved -or !$repoInfo.comparisonAvailable) {
-                Write-Host "Found an upstream condition needing attention for [$($repo.full_name)]"
-                $reposWithUpdates += $repoInfo
-            } 
+            $repoInfo | Add-Member -NotePropertyName forkArchived -NotePropertyValue ([bool]$repo.archived) -Force
+
+            if ($repoInfo.upstreamStatus -like '*rate_limited') {
+                throw "Stopping fork scan because GitHub rate limits were exhausted while checking [$($repo.full_name)]."
+            }
+            $transientFailure = $repoInfo.upstreamStatus -like '*transient_failure'
+            $needsAttention = !$transientFailure -and (
+                ($repoInfo.updateAvailable -and !$repoInfo.forkArchived) -or $repoInfo.parentArchived -or $repoInfo.parentMoved -or
+                !$repoInfo.upstreamResolved -or !$repoInfo.comparisonAvailable
+            )
+            $repoInfo | Add-Member -NotePropertyName needsAttention -NotePropertyValue ([bool]$needsAttention) -Force
+            $checkedForks += $repoInfo
+
+            if ($transientFailure) {
+                Write-Warning "Skipping persistent notification for [$($repo.full_name)] after a transient GitHub API failure; a later run will retry."
+            }
+            elseif ($needsAttention) {
+                Write-Information "Found an upstream condition needing attention for [$($repo.full_name)]" -InformationAction Continue
+            }
             else {
-                Write-Host "No updates available from parent"
+                Write-Information "No updates available from parent" -InformationAction Continue
             }
         }
         else {
-            Write-Host "Skipping repository [$($repo.full_name)] since it is not a fork or has been archived or is disabled"
+            Write-Information "Skipping repository [$($repo.full_name)] since it is not a fork or is disabled" -InformationAction Continue
         }
     }
 
-    Write-Host "Found [$($reposWithUpdates.Count)] forks requiring upstream attention"
+    $attentionCount = @($checkedForks | Where-Object needsAttention).Count
+    Write-Information "Found [$attentionCount] forks requiring upstream attention" -InformationAction Continue
     if ($null -ne $env:GITHUB_STEP_SUMMARY) {
-        Write-Output "Found [$($reposWithUpdates.Count)] forks requiring upstream attention" >> $env:GITHUB_STEP_SUMMARY
+        Write-Output "Found [$attentionCount] forks requiring upstream attention" >> $env:GITHUB_STEP_SUMMARY
     }
-    return $reposWithUpdates
+    return $checkedForks
 }
 
 function ConvertTo-CompareLinkBody {
@@ -389,41 +403,75 @@ function CreateUpstreamAttentionIssue {
 
     $issueTitle = "Parent repository for [$($repoInfo.repoName)] needs attention"
     $matchingIssues = @($existingIssues | Where-Object { $_.title -eq $issueTitle })
-    $openIssue = $null
     foreach ($candidateIssue in $matchingIssues) {
-        if ([string]$candidateIssue.state -ieq 'open') {
-            $openIssue = $candidateIssue
-            break
+        try {
+            # Re-read before changing or reopening so maintainer edits made after
+            # the listing are retained.
+            $current = Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($candidateIssue.number)" -PAT $PAT
+            $updatedBody = ConvertTo-UpstreamStatusBody -body $current.body -section (Get-UpstreamStatusMessage -repoInfo $repoInfo)
+            if ($current.state -ieq 'open') {
+                if ($updatedBody -cne $current.body) {
+                    Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($candidateIssue.number)" -PAT $PAT `
+                        -method PATCH -body @{ body = $updatedBody } | Out-Null
+                }
+                continue
+            }
+
+            if ($current.state -ieq 'closed' -and $updatedBody -cne $current.body) {
+                Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($candidateIssue.number)" -PAT $PAT `
+                    -method PATCH -body @{ state = 'open'; body = $updatedBody } | Out-Null
+            }
+            elseif ($current.state -ieq 'closed') {
+                Write-Information "Upstream attention issue [$issueTitle] is closed and its diagnostic has not changed; not recreating it." -InformationAction Continue
+            }
         }
-    }
-    if ($null -ne $openIssue) {
-        $current = Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($openIssue.number)" -PAT $PAT
-        if ($current.state -ne 'open') { return }
-        $updatedBody = ConvertTo-UpstreamStatusBody -body $current.body -section (Get-UpstreamStatusMessage -repoInfo $repoInfo)
-        if ($updatedBody -cne $current.body) {
-            Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($openIssue.number)" -PAT $PAT `
-                -method PATCH -body @{ body = $updatedBody } | Out-Null
+        catch {
+            Write-Warning "Could not update upstream attention issue #$($candidateIssue.number) for [$($repoInfo.repoName)]; leaving it unchanged. $_"
         }
-        return
     }
 
-    if ($matchingIssues.Count -gt 0) {
-        $closedIssue = $matchingIssues | Select-Object -First 1
-        $updatedBody = ConvertTo-UpstreamStatusBody -body $closedIssue.body -section (Get-UpstreamStatusMessage -repoInfo $repoInfo)
-        if ($updatedBody -cne $closedIssue.body) {
-            Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($closedIssue.number)" -PAT $PAT `
-                -method PATCH -body @{ state = 'open'; body = $updatedBody } | Out-Null
-        }
-        else {
-            Write-Host "Upstream attention issue [$issueTitle] is closed and its diagnostic has not changed; not recreating it."
-        }
-        return
-    }
+    if ($matchingIssues.Count -gt 0) { return }
 
     $body = "The updater could not safely compare the fork with its recorded upstream, or an existing update notice had a stale compare link.`n`n"
     $body += Get-UpstreamStatusMessage -repoInfo $repoInfo
     CreateNewIssueForRepo -repoInfo $repoInfo -issuesRepositoryName $issuesRepositoryName `
         -title $issueTitle -body $body -PAT $PAT -userName $userName -labels ''
+}
+
+function UpdateExistingUpdateIssueCompareLink {
+    param (
+        [object] $repoInfo,
+        [string] $issuesRepositoryName,
+        [object] $existingIssues,
+        [string] $PAT
+    )
+
+    if (!$repoInfo.upstreamResolved -or [string]::IsNullOrWhiteSpace($repoInfo.compareUrl)) { return }
+
+    $issueTitle = "Parent repository for [$($repoInfo.repoName)] has updates available"
+    foreach ($issue in @($existingIssues | Where-Object { $_.title -eq $issueTitle })) {
+        try {
+            $updatedBody = ConvertTo-CompareLinkBody -body $issue.body -compareUrl $repoInfo.compareUrl
+        }
+        catch {
+            Write-Warning "Could not repair compare link in issue #$($issue.number) for [$($repoInfo.repoName)]; leaving the issue unchanged. $_"
+            continue
+        }
+        if ($updatedBody -ceq $issue.body) { continue }
+
+        try {
+            $current = Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($issue.number)" -PAT $PAT
+            if ($current.state -ine 'open') { continue }
+            $updatedCurrentBody = ConvertTo-CompareLinkBody -body $current.body -compareUrl $repoInfo.compareUrl
+            if ($updatedCurrentBody -cne $current.body) {
+                Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($issue.number)" -PAT $PAT `
+                    -method PATCH -body @{ body = $updatedCurrentBody } | Out-Null
+            }
+        }
+        catch {
+            Write-Warning "Could not refresh compare link in issue #$($issue.number) for [$($repoInfo.repoName)]; leaving the issue unchanged. $_"
+        }
+    }
 }
 
 function CreateIssueFor { 
@@ -436,9 +484,9 @@ function CreateIssueFor {
         [object] $usageScan
     )
 
-    #Write-Host "- repoName $($repoInfo.repoName)"
-    #Write-Host "- parentUrl $($repoInfo.parentUrl)"
-    #Write-Host "- compareUrl $($repoInfo.compareUrl)"
+    #Write-Information -InformationAction Continue "- repoName $($repoInfo.repoName)"
+    #Write-Information -InformationAction Continue "- parentUrl $($repoInfo.parentUrl)"
+    #Write-Information -InformationAction Continue "- compareUrl $($repoInfo.compareUrl)"
 
     $labels = ""
     if ($repoInfo.parentArchived) {
@@ -462,31 +510,22 @@ function CreateIssueFor {
     else {
         if ($repoInfo.parentArchived -and $null -ne $usageScan) {
             foreach ($issue in $existingIssueForRepo) {
-                $updatedBody = Set-ActionUsageSection -body $issue.body -section $section
-                if ($updatedBody -cne $issue.body) {
-                    # Preserve edits made after the initial issues listing.
-                    $current = Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($issue.number)" -PAT $PAT
-                    if ($current.state -ne 'open') { continue }
-                    $updatedBody = Set-ActionUsageSection -body $current.body -section $section
-                    Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($issue.number)" -PAT $PAT -method PATCH -body @{ body = $updatedBody } | Out-Null
-                }
-            }
-        }
-        elseif (!$repoInfo.parentArchived -and $repoInfo.compareUrl) {
-            foreach ($issue in $existingIssueForRepo) {
-                $updatedBody = ConvertTo-CompareLinkBody -body $issue.body -compareUrl $repoInfo.compareUrl
-                if ($updatedBody -cne $issue.body) {
-                    $current = Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($issue.number)" -PAT $PAT
-                    if ($current.state -ne 'open') { continue }
-                    $updatedBody = ConvertTo-CompareLinkBody -body $current.body -compareUrl $repoInfo.compareUrl
-                    if ($updatedBody -cne $current.body) {
-                        Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($issue.number)" -PAT $PAT `
-                            -method PATCH -body @{ body = $updatedBody } | Out-Null
+                try {
+                    $updatedBody = Set-ActionUsageSection -body $issue.body -section $section
+                    if ($updatedBody -cne $issue.body) {
+                        # Preserve edits made after the initial issues listing.
+                        $current = Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($issue.number)" -PAT $PAT
+                        if ($current.state -ne 'open') { continue }
+                        $updatedBody = Set-ActionUsageSection -body $current.body -section $section
+                        Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues/$($issue.number)" -PAT $PAT -method PATCH -body @{ body = $updatedBody } | Out-Null
                     }
                 }
+                catch {
+                    Write-Warning "Could not update archived notice #$($issue.number) for [$($repoInfo.repoName)]; leaving it unchanged. $_"
+                }
             }
         }
-        Write-Host "Issue with title [$issueTitle] already exists"
+        Write-Information "Issue with title [$issueTitle] already exists" -InformationAction Continue
     }
 }
 
@@ -501,12 +540,31 @@ function CreateIssuesForReposWithUpdates {
 
     $existingIssues = @(Get-OpenForkIssues -repository $issuesRepository -PAT $PAT)
 
-    Write-Host "Found $($existingIssues.Count) existing issues in issues repository [$issuesRepository]"
+    Write-Information -InformationAction Continue "Found $($existingIssues.Count) existing issues in issues repository [$issuesRepository]"
+
+    foreach ($repo in $reposWithUpdates) {
+        $canonicalOwner = $null
+        if ($repo.parentUrl -match '^https://github\.com/(?<owner>[A-Za-z0-9-]+)/') {
+            $canonicalOwner = $Matches.owner
+        }
+        if ($canonicalOwner) {
+            $updateTitle = "Parent repository for [$($repo.repoName)] has updates available"
+            $updateIssues = @($existingIssues | Where-Object { $_.title -eq $updateTitle })
+            $staleReference = Get-StaleCompareReference -issues $updateIssues -canonicalOwner $canonicalOwner
+            if ($staleReference.isStale) {
+                $repo | Add-Member -NotePropertyName staleCompareReference -NotePropertyValue $staleReference.reference -Force
+            }
+        }
+    }
 
     $diagnosticRepos = @($reposWithUpdates | Where-Object {
-        ($_.PSObject.Properties.Name -contains 'upstreamResolved' -and !$_.upstreamResolved) -or
-        ($_.PSObject.Properties.Name -contains 'comparisonAvailable' -and !$_.comparisonAvailable) -or
-        ($_.PSObject.Properties.Name -contains 'parentMoved' -and $_.parentMoved)
+        $transientFailure = $_.upstreamStatus -like '*transient_failure'
+        !$transientFailure -and (
+            ($_.PSObject.Properties.Name -contains 'upstreamResolved' -and !$_.upstreamResolved) -or
+            ($_.PSObject.Properties.Name -contains 'comparisonAvailable' -and !$_.comparisonAvailable) -or
+            ($_.PSObject.Properties.Name -contains 'parentMoved' -and $_.parentMoved) -or
+            ($_.PSObject.Properties.Name -contains 'staleCompareReference' -and $_.staleCompareReference)
+        )
     })
     $allIssues = $existingIssues
     $allIssuesAvailable = $true
@@ -525,23 +583,21 @@ function CreateIssuesForReposWithUpdates {
         $usageScan = Get-ActionUsageScan -owners $usageOwners -PAT $PAT
     }
     foreach ($repo in $reposWithUpdates) {
-        $canonicalOwner = $null
-        if ($repo.parentUrl -match '^https://github\.com/(?<owner>[A-Za-z0-9-]+)/') {
-            $canonicalOwner = $Matches.owner
+        if ($repo.upstreamResolved -and $repo.compareUrl) {
+            $issuesForLinkRepair = if ($allIssuesAvailable) { $allIssues } else { $existingIssues }
+            UpdateExistingUpdateIssueCompareLink -repoInfo $repo -issuesRepositoryName $issuesRepository `
+                -existingIssues $issuesForLinkRepair -PAT $PAT
         }
-        if ($canonicalOwner) {
-            $updateTitle = "Parent repository for [$($repo.repoName)] has updates available"
-            $updateIssues = @($existingIssues | Where-Object { $_.title -eq $updateTitle })
-            $staleReference = Get-StaleCompareReference -issues $updateIssues -canonicalOwner $canonicalOwner
-            if ($staleReference.isStale) {
-                $repo | Add-Member -NotePropertyName staleCompareReference -NotePropertyValue $staleReference.reference -Force
-            }
-        }
+
         $hasResolutionStatus = $repo.PSObject.Properties.Name -contains 'upstreamResolved'
         $hasComparisonStatus = $repo.PSObject.Properties.Name -contains 'comparisonAvailable'
-        if (($hasResolutionStatus -and !$repo.upstreamResolved) -or
+        $transientFailure = $repo.upstreamStatus -like '*transient_failure'
+        $needsDiagnostic = !$transientFailure -and (
+            ($hasResolutionStatus -and !$repo.upstreamResolved) -or
             ($hasComparisonStatus -and !$repo.comparisonAvailable) -or
-            $repo.parentMoved -or $repo.staleCompareReference) {
+            $repo.parentMoved -or $repo.staleCompareReference
+        )
+        if ($needsDiagnostic) {
             $openDiagnostic = @($existingIssues | Where-Object {
                 $_.title -eq "Parent repository for [$($repo.repoName)] needs attention"
             })
@@ -551,7 +607,7 @@ function CreateIssuesForReposWithUpdates {
             }
         }
         $hasUpdateStatus = $repo.PSObject.Properties.Name -contains 'updateAvailable'
-        if ($repo.parentArchived -or !$hasUpdateStatus -or $repo.updateAvailable) {
+        if ($repo.parentArchived -or (!$repo.forkArchived -and (!$hasUpdateStatus -or $repo.updateAvailable))) {
             CreateIssueFor -repoInfo $repo -issuesRepositoryName $issuesRepository -existingIssues $existingIssues `
                 -PAT $PAT -userName $userName -usageScan $usageScan
         }
@@ -594,9 +650,9 @@ else {
     # production flow:
     $reposWithUpdates = CheckAllReposInOrg -orgName $orgName -userName $userName -PAT $PAT -issuesRepository $issuesRepository
 
-    if ($reposWithUpdates.Count -gt 0) {
+    if (@($reposWithUpdates).Count -gt 0) {
         CreateIssuesForReposWithUpdates $reposWithUpdates -issuesRepository $issuesRepository -userName $userName -PAT $PAT -usageOwners $usageOwners
     }
 
-    return $reposWithUpdates
+    return @($reposWithUpdates | Where-Object needsAttention)
 }
