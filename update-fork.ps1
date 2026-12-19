@@ -55,6 +55,15 @@ function InvokeAuthenticatedForkGit {
     }
 }
 
+function InvokeForkUpdateGit {
+    param ([string[]] $gitArguments)
+
+    git @gitArguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Git operation [$($gitArguments -join ' ')] failed with exit code [$LASTEXITCODE]."
+    }
+}
+
 function UpdateFork {
     param (
         [string] $fork,
@@ -64,8 +73,8 @@ function UpdateFork {
     $forkUrl = GetForkCloneUrl -fork $fork
 
     # set user settings
-    git config --global user.email "noreply@githubupdater.com"
-    git config --global user.name "GitHub Fork Updater"
+    InvokeForkUpdateGit -gitArguments @("config", "--global", "user.email", "noreply@githubupdater.com")
+    InvokeForkUpdateGit -gitArguments @("config", "--global", "user.name", "GitHub Fork Updater")
 
     # create new temp dir to hold the fork
     New-Item -ItemType Directory $sourceDirectory
@@ -77,31 +86,47 @@ function UpdateFork {
     Write-Information -InformationAction Continue "Found forks parent with url [$($parent.parentUrl)] and verified repository ID [$($parent.parentId)]"
 
     # add remote to the parent
-    git remote add github $parent.parentUrl
+    InvokeForkUpdateGit -gitArguments @("remote", "add", "github", $parent.parentUrl)
 
     # fetch the changes from the parent
     Write-Information -InformationAction Continue "Fetching changes from parent repo"
-    git fetch github $parent.parentDefaultBranch --tags --force
+    InvokeForkUpdateGit -gitArguments @("fetch", "github", $parent.parentDefaultBranch, "--tags", "--force")
 
     # make sure you are on the right branch
     Write-Information -InformationAction Continue "Pulling all changes from parent branch [$($parent.parentDefaultBranch)] into fork branch [$($parent.forkDefaultBranch)]"
-    git checkout $parent.forkDefaultBranch
+    InvokeForkUpdateGit -gitArguments @("checkout", $parent.forkDefaultBranch)
 
     # merge in any changes from the branch
     Write-Information -InformationAction Continue "Merging changes from parent repo"
     git merge "github/$($parent.parentDefaultBranch)" --ff
+    if ($LASTEXITCODE -ne 0) {
+        Write-Information -InformationAction Continue "The upstream merge failed, aborting the update"
+        git merge --abort
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Git could not abort the failed merge cleanly."
+        }
+        return 1
+    }
 
-    # check if there are any merge conflicts
-    $mergeConflict = git status | Select-String "both modified"
+    # Refuse to push if Git reports any unresolved conflict, including add/add.
+    $gitStatus = git status --porcelain
+    if ($LASTEXITCODE -ne 0) {
+        throw "Git status failed after merging the upstream branch with exit code [$LASTEXITCODE]."
+    }
+    $mergeConflict = $gitStatus | Select-String '^(AA|AU|UA|DD|DU|UD|UU)\s'
     if ($mergeConflict) {
         Write-Information -InformationAction Continue "Found merge conflicts, aborting the update"
         git merge --abort
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Git could not abort the conflicting merge cleanly."
+        }
         return 1
     }
 
     # push the changes back to your repo
     Write-Information -InformationAction Continue "Pushing changes back to fork"
-    InvokeAuthenticatedForkGit -forkUrl $forkUrl -PAT $PAT -gitArguments @("push", "origin", $parent.forkDefaultBranch, "--tags", "--force")
+    InvokeAuthenticatedForkGit -forkUrl $forkUrl -PAT $PAT -gitArguments @("push", "origin", $parent.forkDefaultBranch)
+    InvokeAuthenticatedForkGit -forkUrl $forkUrl -PAT $PAT -gitArguments @("push", "origin", "--tags")
 
     Write-Information -InformationAction Continue "Completed fork update"
 }
@@ -124,7 +149,7 @@ function Main {
     $forkResult = UpdateFork -fork $fork -PAT $PAT
     if ($forkResult -eq 1) {
         Write-Information -InformationAction Continue "Error with the update of the fork, halting execution"
-        AddCommentToIssue -number $issueId -message ":warning: Found merge conflicts, aborting the update" -repoName $issuesRepository -PAT $PAT
+        AddCommentToIssue -number $issueId -message ":warning: The upstream merge failed or has conflicts. The update was aborted; check the workflow log." -repoName $issuesRepository -PAT $PAT
         return 1
     }
 

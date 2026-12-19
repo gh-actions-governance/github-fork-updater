@@ -169,7 +169,7 @@ function GetBranchComparison {
     )
 
     if ($fork -notmatch '^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$' -or
-        $parent.owner.login -notmatch '^[A-Za-z0-9-]+$' -or
+        $parent.full_name -notmatch '^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$' -or
         [string]::IsNullOrWhiteSpace($forkBranch) -or
         [string]::IsNullOrWhiteSpace($parentBranch)) {
         return [PSCustomObject]@{
@@ -184,7 +184,36 @@ function GetBranchComparison {
     }
 
     $base = [Uri]::EscapeDataString($forkBranch)
-    $head = "$($parent.owner.login):$([Uri]::EscapeDataString($parentBranch))"
+    try {
+        $upstreamBranch = Invoke-GitHubApi -path "/repos/$($parent.full_name)/branches/$([Uri]::EscapeDataString($parentBranch))" -PAT $PAT
+    }
+    catch {
+        $failure = Get-GitHubApiErrorDetail -ErrorRecord $_
+        $status = if ($failure.category -eq 'not_found') { 'upstream_branch_unavailable' } else { $failure.category }
+        return [PSCustomObject]@{
+            available = $false
+            status = $status
+            httpStatus = $failure.statusCode
+            message = "Could not resolve upstream branch [$($parent.full_name):$parentBranch] to a commit: $($failure.message)"
+            aheadBy = $null
+            behindBy = $null
+            comparisonStatus = $null
+        }
+    }
+
+    $head = [string]$upstreamBranch.commit.sha
+    if ($head -notmatch '^(?i:[0-9a-f]{40}|[0-9a-f]{64})$') {
+        return [PSCustomObject]@{
+            available = $false
+            status = 'invalid_upstream_branch_response'
+            httpStatus = $null
+            message = "GitHub did not return a valid commit ID for upstream branch [$($parent.full_name):$parentBranch]."
+            aheadBy = $null
+            behindBy = $null
+            comparisonStatus = $null
+        }
+    }
+
     try {
         $comparison = Invoke-GitHubApi -path "/repos/$fork/compare/$base...$head" -PAT $PAT
     }

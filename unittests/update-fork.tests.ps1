@@ -34,7 +34,7 @@ Describe "Fork Git authentication" {
 
     It "authenticates <operation> without putting credentials in Git arguments" -ForEach @(
         @{ operation = "clone"; gitArguments = @("clone", "--", "https://github.com/example/fork.git", ".") }
-        @{ operation = "push"; gitArguments = @("push", "origin", "main", "--tags", "--force") }
+        @{ operation = "push"; gitArguments = @("push", "origin", "main") }
     ) {
         InvokeAuthenticatedForkGit -forkUrl $script:forkUrl -PAT $script:token -gitArguments $gitArguments
         $call = $script:gitCalls[0]
@@ -87,7 +87,7 @@ Describe "Fork Git authentication" {
         ($output | Out-String) | Should -Not -Match "https://[^/]*@"
         ($output | Out-String) | Should -Match ([regex]::Escape($script:forkUrl))
         $authenticated = @($script:gitCalls | Where-Object Header)
-        $authenticated.Count | Should -Be 2
+        $authenticated.Count | Should -Be 3
         @($authenticated[0].Arguments) | Should -Contain "clone"
         @($authenticated[1].Arguments) | Should -Contain "push"
         $upstreamFetch = @($script:gitCalls | Where-Object { $_.Arguments -contains "fetch" })
@@ -112,7 +112,37 @@ Describe "Fork Git authentication" {
         ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) | Should -Contain "fetch github main --tags --force"
         ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) | Should -Contain "checkout develop"
         ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) | Should -Contain "merge github/main --ff"
-        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) -join "`n" | Should -Match 'push origin develop --tags --force$'
+        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) -join "`n" | Should -Match 'push origin develop'
+        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) -join "`n" | Should -Match 'push origin --tags'
+        ($script:gitCalls | Where-Object { $_.Arguments -contains "push" } | ForEach-Object { $_.Arguments -join " " }) -join "`n" | Should -Not -Match -- '--force'
+    }
+
+    It "aborts a failed merge without pushing" {
+        Mock New-Item {}
+        Mock Set-Location {}
+        Mock GetParentInfo { @{ parentId = 22; parentUrl = "https://github.com/example/upstream"; parentDefaultBranch = "main"; forkDefaultBranch = "develop" } }
+        Mock git {
+            $script:gitCalls += [PSCustomObject]@{ Arguments = @($args) }
+            if ($args -contains 'merge' -and $args -notcontains '--abort') { $global:LASTEXITCODE = 1 }
+            else { $global:LASTEXITCODE = 0 }
+        }
+        $result = UpdateFork -fork "example/fork" -PAT $script:token
+        $result | Should -Be 1
+        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) | Should -Contain 'merge --abort'
+        Should -Invoke git -Times 0 -Exactly -ParameterFilter { $args -contains 'push' }
+    }
+
+    It "aborts an unresolved add-add conflict without pushing" {
+        Mock New-Item {}
+        Mock Set-Location {}
+        Mock GetParentInfo { @{ parentId = 22; parentUrl = "https://github.com/example/upstream"; parentDefaultBranch = "main"; forkDefaultBranch = "develop" } }
+        Mock git {
+            $global:LASTEXITCODE = 0
+            if ($args -contains 'status') { return 'AA conflicted-file' }
+        }
+        $result = UpdateFork -fork "example/fork" -PAT $script:token
+        $result | Should -Be 1
+        Should -Invoke git -Times 0 -Exactly -ParameterFilter { $args -contains 'push' }
     }
 
     It "resolves the fork parent by recorded ID before setting the upstream remote" {

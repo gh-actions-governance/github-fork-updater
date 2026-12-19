@@ -33,10 +33,14 @@ Describe "Fork upstream resolution and comparison" {
             archived = $false
             owner = [PSCustomObject]@{ login = 'new-owner' }
         }
+        $script:upstreamSha = '0123456789abcdef0123456789abcdef01234567'
         Mock Invoke-GitHubApi {
             if ($path -eq '/repos/forks/action') { return $script:forkResponse }
             if ($path -eq '/repositories/22') { return $script:canonicalParent }
-            if ($path -eq '/repos/forks/action/compare/develop...new-owner:main') {
+            if ($path -eq '/repos/new-owner/action/branches/main') {
+                return [PSCustomObject]@{ commit = [PSCustomObject]@{ sha = $script:upstreamSha } }
+            }
+            if ($path -eq "/repos/forks/action/compare/develop...$script:upstreamSha") {
                 return [PSCustomObject]@{ status = 'ahead'; ahead_by = 2; behind_by = 0 }
             }
             throw "Unexpected GitHub API path [$path]"
@@ -52,9 +56,12 @@ Describe "Fork upstream resolution and comparison" {
         $result.parentUrl | Should -Be 'https://github.com/new-owner/action'
         $result.updateAvailable | Should -BeTrue
         $result.aheadBy | Should -Be 2
-        $result.compareUrl | Should -Be 'https://github.com/forks/action/compare/develop...new-owner:main'
+        $result.compareUrl | Should -Be 'https://github.com/forks/action/compare/develop...new-owner:action:main'
         Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter {
-            $path -eq '/repos/forks/action/compare/develop...new-owner:main'
+            $path -eq "/repos/new-owner/action/branches/main"
+        }
+        Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter {
+            $path -eq "/repos/forks/action/compare/develop...$script:upstreamSha"
         }
         Should -Invoke GetBranchInfo -Times 0 -Exactly
     }
@@ -71,7 +78,10 @@ Describe "Fork upstream resolution and comparison" {
             if ($path -eq '/repos/forks/action') { return $script:forkResponse }
             if ($path -eq '/repositories/22') { return $script:canonicalParent }
             if ($path -eq '/repos/old-owner/action') { return $script:replacementParent }
-            if ($path -eq '/repos/forks/action/compare/develop...new-owner:main') {
+            if ($path -eq '/repos/new-owner/action/branches/main') {
+                return [PSCustomObject]@{ commit = [PSCustomObject]@{ sha = $script:upstreamSha } }
+            }
+            if ($path -eq "/repos/forks/action/compare/develop...$script:upstreamSha") {
                 return [PSCustomObject]@{ status = 'ahead'; ahead_by = 2; behind_by = 0 }
             }
             throw "Unexpected GitHub API path [$path]"
@@ -120,6 +130,9 @@ Describe "Fork upstream resolution and comparison" {
         Mock Invoke-GitHubApi {
             if ($path -eq '/repos/forks/action') { return $script:forkResponse }
             if ($path -eq '/repositories/22') { return $script:canonicalParent }
+            if ($path -eq '/repos/new-owner/action/branches/main') {
+                return [PSCustomObject]@{ commit = [PSCustomObject]@{ sha = $script:upstreamSha } }
+            }
             $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::Forbidden)
             throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('forbidden', $response)
         } -ParameterFilter { $path -like '/repos/forks/action/compare/*' }
@@ -128,6 +141,27 @@ Describe "Fork upstream resolution and comparison" {
         $result.comparisonAvailable | Should -BeFalse
         $result.upstreamStatus | Should -Be 'permission_denied'
         $result.parentUrl | Should -Be 'https://github.com/new-owner/action'
+    }
+
+    It "rejects an invalid upstream branch commit without attempting a comparison" {
+        Mock Invoke-GitHubApi { @{ commit = @{ sha = 'not-a-commit' } } } -ParameterFilter {
+            $path -eq '/repos/new-owner/action/branches/main'
+        }
+        $result = FindRepoOrigin -repoUrl 'https://api.github.com/repos/forks/action' -userName user -PAT fake
+        $result.comparisonAvailable | Should -BeFalse
+        $result.upstreamStatus | Should -Be 'invalid_upstream_branch_response'
+        Should -Invoke Invoke-GitHubApi -Times 0 -Exactly -ParameterFilter { $path -like '/repos/forks/action/compare/*' }
+    }
+
+    It "reports an unavailable upstream branch separately" {
+        Mock Invoke-GitHubApi {
+            $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::NotFound)
+            throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('missing', $response)
+        } -ParameterFilter { $path -eq '/repos/new-owner/action/branches/main' }
+        $result = FindRepoOrigin -repoUrl 'https://api.github.com/repos/forks/action' -userName user -PAT fake
+        $result.comparisonAvailable | Should -BeFalse
+        $result.upstreamStatus | Should -Be 'upstream_branch_unavailable'
+        Should -Invoke Invoke-GitHubApi -Times 0 -Exactly -ParameterFilter { $path -like '/repos/forks/action/compare/*' }
     }
 }
 
@@ -174,6 +208,47 @@ Describe "Fork scan availability and notification behavior" {
         CreateIssuesForReposWithUpdates -reposWithUpdates $checked -issuesRepository owners/notices -PAT fake -usageOwners @()
         Should -Invoke CreateUpstreamAttentionIssue -Times 0 -Exactly
         Should -Invoke CreateIssueFor -Times 0 -Exactly
+    }
+
+    It "excludes archived child forks from archived-parent attention counts" {
+        Mock FindAllRepos {
+            @(@{ fork = $true; archived = $true; disabled = $false; full_name = 'forks/action'; url = 'https://api.github.com/repos/forks/action' })
+        }
+        Mock FindRepoOrigin {
+            [PSCustomObject]@{
+                repoName = 'forks/action'
+                upstreamStatus = 'resolved'
+                upstreamResolved = $true
+                comparisonAvailable = $true
+                updateAvailable = $false
+                parentArchived = $true
+                parentMoved = $false
+            }
+        }
+        $checked = @(CheckAllReposInOrg -orgName forks -userName user -PAT fake -issuesRepository owners/notices -InformationAction SilentlyContinue)
+        $checked[0].needsAttention | Should -BeFalse
+    }
+
+    It "retains archived-parent attention when comparison fails transiently" {
+        Mock FindAllRepos {
+            @(@{ fork = $true; archived = $false; disabled = $false; full_name = 'forks/action'; url = 'https://api.github.com/repos/forks/action' })
+        }
+        Mock FindRepoOrigin {
+            [PSCustomObject]@{
+                repoName = 'forks/action'; upstreamStatus = 'transient_failure'
+                upstreamResolved = $true; comparisonAvailable = $false; updateAvailable = $false
+                parentArchived = $true; parentMoved = $false
+            }
+        }
+        $checked = @(CheckAllReposInOrg -orgName forks -userName user -PAT fake -issuesRepository owners/notices -WarningAction SilentlyContinue)
+        $checked[0].needsAttention | Should -BeTrue
+        Mock Get-OpenForkIssues { @() }
+        Mock Get-ActionUsageScan {}
+        Mock CreateIssueFor {}
+        Mock CreateUpstreamAttentionIssue {}
+        CreateIssuesForReposWithUpdates -reposWithUpdates $checked -issuesRepository owners/notices -PAT fake -usageOwners @()
+        Should -Invoke CreateIssueFor -Times 1 -Exactly
+        Should -Invoke CreateUpstreamAttentionIssue -Times 0 -Exactly
     }
 }
 
@@ -482,7 +557,7 @@ Describe "Action usage archived notices" {
 
     It "leaves existing update-available notices unchanged" {
         $repoInfo.parentArchived = $false
-        $issue = @{ number = 7; title = 'Parent repository for [forks/action] has updates available'; body = '[compare link](https://github.com/forks/action/compare/main...upstream:main)' }
+        $issue = @{ number = 7; title = 'Parent repository for [forks/action] has updates available'; body = '[compare link](https://github.com/forks/action/compare/main...upstream:action:main)' }
         CreateIssueFor -repoInfo $repoInfo -issuesRepositoryName owners/notices -existingIssues @($issue) -PAT fake -usageScan $scan
         Should -Invoke Invoke-GitHubApi -Times 0 -Exactly
         Should -Invoke CreateNewIssueForRepo -Times 0 -Exactly
@@ -491,12 +566,12 @@ Describe "Action usage archived notices" {
     It "repairs a stale compare link without overwriting other issue text" {
         $repoInfo.parentArchived = $false
         $repoInfo.upstreamResolved = $true
-        $repoInfo.compareUrl = 'https://github.com/forks/action/compare/main...canonical:main'
+        $repoInfo.compareUrl = 'https://github.com/forks/action/compare/main...canonical:action:main'
         $script:currentIssue = @{
             number = 7
             title = 'Parent repository for [forks/action] has updates available'
             state = 'open'
-            body = 'Reviewer notes stay here.' + "`n" + '[compare link](https://github.com/forks/action/compare/main..old:main)'
+            body = 'Reviewer notes stay here.' + "`n" + '[compare link](https://github.com/forks/action/compare/main..old:action:main)'
         }
         Mock Invoke-GitHubApi {
             if ($method -eq 'PATCH') {
@@ -508,9 +583,34 @@ Describe "Action usage archived notices" {
         $existing = @($script:currentIssue)
         UpdateExistingUpdateIssueCompareLink -repoInfo $repoInfo -issuesRepositoryName owners/notices -existingIssues $existing -PAT fake
         $script:currentIssue.body | Should -Match 'Reviewer notes stay here'
-        $script:currentIssue.body | Should -Match '\[compare link\]\(https://github.com/forks/action/compare/main\.\.\.canonical:main\)'
+        $script:currentIssue.body | Should -Match '\[compare link\]\(https://github.com/forks/action/compare/main\.\.\.canonical:action:main\)'
         UpdateExistingUpdateIssueCompareLink -repoInfo $repoInfo -issuesRepositoryName owners/notices -existingIssues @($script:currentIssue) -PAT fake
         Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter { $method -eq 'PATCH' }
+    }
+
+    It "keeps identical managed compare sections unchanged across CRLF and LF" {
+        $repoInfo.compareUrl = 'https://github.com/forks/action/compare/main...canonical:action:main'
+        $sectionBody = ConvertTo-CompareLinkBody -body 'Maintainer notes' -compareUrl $repoInfo.compareUrl
+        $crlfBody = $sectionBody -replace "`n", "`r`n"
+        (ConvertTo-CompareLinkBody -body $crlfBody -compareUrl $repoInfo.compareUrl) | Should -Be $crlfBody
+        $statusSection = Get-UpstreamStatusMessage -repoInfo $repoInfo
+        $statusBody = "Maintainer notes`n$statusSection"
+        $crlfStatusBody = $statusBody -replace "`n", "`r`n"
+        (ConvertTo-UpstreamStatusBody -body $crlfStatusBody -section $statusSection) | Should -Be $crlfStatusBody
+    }
+
+    It "does not repair a closed update issue" {
+        $repoInfo.parentArchived = $false
+        $repoInfo.upstreamResolved = $true
+        $repoInfo.compareUrl = 'https://github.com/forks/action/compare/main...canonical:action:main'
+        $issue = @{
+            number = 7
+            title = 'Parent repository for [forks/action] has updates available'
+            state = 'closed'
+            body = '[compare link](https://github.com/forks/action/compare/main..old:action:main)'
+        }
+        UpdateExistingUpdateIssueCompareLink -repoInfo $repoInfo -issuesRepositoryName owners/notices -existingIssues @($issue) -PAT fake
+        Should -Invoke Invoke-GitHubApi -Times 0 -Exactly
     }
 
     It "aborts if issue listing fails before scanning or writing" {
@@ -526,6 +626,19 @@ Describe "Action usage archived notices" {
         Mock Get-ActionUsageScan { $scan }
         CreateIssuesForReposWithUpdates -reposWithUpdates @($repoInfo, $repoInfo) -issuesRepository owners/notices -PAT fake -usageOwners consumers
         Should -Invoke Get-ActionUsageScan -Times 1 -Exactly -ParameterFilter { $owners -contains 'consumers' }
+    }
+
+    It "does not scan usage or create archived notices for archived child forks" {
+        $repoInfo | Add-Member -NotePropertyName forkArchived -NotePropertyValue $true -Force
+        $repoInfo | Add-Member -NotePropertyName upstreamResolved -NotePropertyValue $true -Force
+        $repoInfo | Add-Member -NotePropertyName comparisonAvailable -NotePropertyValue $true -Force
+        $repoInfo | Add-Member -NotePropertyName updateAvailable -NotePropertyValue $false -Force
+        Mock Get-OpenForkIssues { @() }
+        Mock Get-ActionUsageScan {}
+        Mock CreateIssueFor {}
+        CreateIssuesForReposWithUpdates -reposWithUpdates @($repoInfo) -issuesRepository owners/notices -PAT fake -usageOwners consumers
+        Should -Invoke Get-ActionUsageScan -Times 0 -Exactly
+        Should -Invoke CreateIssueFor -Times 0 -Exactly
     }
 
     It "does not scan consumers for ordinary update notices" {
@@ -621,11 +734,20 @@ Describe "Upstream attention notices" {
     It "identifies old compare owners as stale references, not upstream identities" {
         $issue = @{
             title = 'Parent repository for [forks/action] has updates available'
-            body = '[compare link](https://github.com/forks/action/compare/main..old-owner:main)'
+            state = 'open'
+            body = '[compare link](https://github.com/forks/action/compare/main..old-owner:action:main)'
         }
-        $reference = Get-StaleCompareReference -issues @($issue) -canonicalOwner 'new-owner'
+        $reference = Get-StaleCompareReference -issues @($issue) -canonicalParent 'new-owner/action'
         $reference.isStale | Should -BeTrue
-        $reference.reference | Should -Be 'old-owner:main'
+        $reference.reference | Should -Be 'old-owner/action:main'
+        $sameOwnerDifferentRepo = Get-StaleCompareReference -issues @(
+            @{ state = 'open'; body = '[Compare the fork with its verified upstream](https://github.com/forks/action/compare/develop...new-owner:other:main)' }
+        ) -canonicalParent 'new-owner/action'
+        $sameOwnerDifferentRepo.isStale | Should -BeTrue
+        $canonical = Get-StaleCompareReference -issues @(
+            @{ state = 'open'; body = '[Compare the fork with its verified upstream](https://github.com/forks/action/compare/develop...new-owner:action:main)' }
+        ) -canonicalParent 'new-owner/action'
+        $canonical.isStale | Should -BeFalse
     }
 
     It "repairs stale links on synchronized archived forks and checks closed issues before diagnostics" {
@@ -634,7 +756,7 @@ Describe "Upstream attention notices" {
             forkArchived = $true
             parentArchived = $false
             parentUrl = 'https://github.com/new-owner/action'
-            compareUrl = 'https://github.com/forks/action/compare/develop...new-owner:main'
+            compareUrl = 'https://github.com/forks/action/compare/develop...new-owner:action:main'
             upstreamResolved = $true
             upstreamStatus = 'resolved'
             comparisonAvailable = $true
@@ -645,14 +767,14 @@ Describe "Upstream attention notices" {
             number = 4
             title = 'Parent repository for [forks/action] has updates available'
             state = 'open'
-            body = '[compare link](https://github.com/forks/action/compare/develop..old-owner:main)'
+            body = '[compare link](https://github.com/forks/action/compare/develop..old-owner:action:main)'
         }
         $script:currentIssueBody = $script:staleUpdateIssue.body
         Mock Get-OpenForkIssues { @($script:staleUpdateIssue) }
         Mock Get-ForkIssueList {
             @($script:staleUpdateIssue, @{ number = 5; title = 'Parent repository for [forks/action] needs attention'; state = 'closed'; body = 'closed diagnostic' })
         }
-        Mock CreateUpstreamAttentionIssue {}
+        Mock CreateUpstreamAttentionIssue { $true }
         Mock CreateIssueFor {}
         Mock Invoke-GitHubApi {
             if ($method -eq 'PATCH') {
@@ -664,7 +786,8 @@ Describe "Upstream attention notices" {
 
         CreateIssuesForReposWithUpdates -reposWithUpdates @($repo) -issuesRepository owners/notices -PAT fake -usageOwners @()
 
-        $script:currentIssueBody | Should -Match '\[compare link\]\(https://github.com/forks/action/compare/develop\.\.\.new-owner:main\)'
+        $script:currentIssueBody | Should -Match '\[compare link\]\(https://github.com/forks/action/compare/develop\.\.\.new-owner:action:main\)'
+        $repo.needsAttention | Should -BeTrue
         Should -Invoke Get-ForkIssueList -Times 1 -Exactly -ParameterFilter { $state -eq 'all' }
         Should -Invoke CreateUpstreamAttentionIssue -Times 1 -Exactly
         Should -Invoke CreateIssueFor -Times 0 -Exactly
@@ -693,6 +816,163 @@ Describe "Upstream attention notices" {
 
         $script:patchedIssues | Should -Contain '/repos/owners/notices/issues/10'
         $script:patchedIssues | Should -Not -Contain '/repos/owners/notices/issues/9'
+    }
+
+    It "prefers an open diagnostic over a closed matching issue" {
+        $closed = @{ number = 8; title = $issueTitle; state = 'closed'; body = 'closed note' }
+        $open = @{ number = 9; title = $issueTitle; state = 'open'; body = 'Maintainer notes' }
+        $script:readIssuePaths = @()
+        Mock Invoke-GitHubApi {
+            $script:readIssuePaths += $path
+            if ($method -eq 'PATCH') { return }
+            return $open
+        }
+        CreateUpstreamAttentionIssue -repoInfo $repoInfo -issuesRepositoryName owners/notices `
+            -existingIssues @($closed, $open) -PAT fake -userName user
+        $script:readIssuePaths | Should -Contain '/repos/owners/notices/issues/9'
+        $script:readIssuePaths | Should -Not -Contain '/repos/owners/notices/issues/8'
+        Should -Invoke CreateNewIssueForRepo -Times 0 -Exactly
+    }
+
+    It "marks an existing diagnostic resolved after a healthy scan without closing it" {
+        $resolvedRepo = [PSCustomObject]@{
+            repoName = 'forks/action'
+            forkArchived = $false
+            parentArchived = $false
+            parentUrl = 'https://github.com/new-owner/action'
+            compareUrl = 'https://github.com/forks/action/compare/main...new-owner:action:main'
+            upstreamResolved = $true
+            upstreamStatus = 'resolved'
+            comparisonAvailable = $true
+            updateAvailable = $false
+            parentMoved = $false
+        }
+        $issue = @{
+            number = 9
+            title = $issueTitle
+            state = 'open'
+            body = "Old diagnostic`n<!-- fork-updater:upstream-status:start -->old<!-- fork-updater:upstream-status:end -->"
+        }
+        $script:patchedDiagnostic = $null
+        Mock Get-OpenForkIssues { @($issue) }
+        Mock Get-ForkIssueList { @($issue) }
+        Mock Invoke-GitHubApi {
+            if ($method -eq 'PATCH') {
+                $script:patchedDiagnostic = $body
+                return
+            }
+            return $issue
+        }
+        Mock CreateIssueFor {}
+        CreateIssuesForReposWithUpdates -reposWithUpdates @($resolvedRepo) -issuesRepository owners/notices -PAT fake -usageOwners @()
+        $script:patchedDiagnostic.body | Should -Match 'Status: \*\*resolved\*\*'
+        $script:patchedDiagnostic.state | Should -BeNullOrEmpty
+        Should -Invoke Get-ForkIssueList -Times 1 -Exactly -ParameterFilter { $state -eq 'all' }
+    }
+
+    It "records recovery on a closed notice and reopens it when the same error recurs" {
+        $issue = @{
+            number = 9; title = $issueTitle; state = 'closed'
+            body = "Notes`n" + (Get-UpstreamStatusMessage -repoInfo $repoInfo)
+        }
+        $healthy = [PSCustomObject]@{
+            repoName = 'forks/action'; forkArchived = $false; parentArchived = $false
+            parentUrl = 'https://github.com/new-owner/action'; compareUrl = $null
+            upstreamResolved = $true; upstreamStatus = 'resolved'
+            comparisonAvailable = $true; updateAvailable = $false; parentMoved = $false
+        }
+        Mock Get-OpenForkIssues { @() }
+        Mock Get-ForkIssueList { @($issue) }
+        Mock Invoke-GitHubApi {
+            if ($method -eq 'PATCH') {
+                $issue.body = $body.body
+                if ($body.state) { $issue.state = $body.state }
+                return
+            }
+            return $issue
+        }
+        Mock CreateIssueFor {}
+        CreateIssuesForReposWithUpdates -reposWithUpdates @($healthy) -issuesRepository owners/notices -PAT fake -usageOwners @()
+        $issue.body | Should -Match 'Status: \*\*resolved\*\*'
+        $issue.state | Should -Be 'closed'
+        CreateUpstreamAttentionIssue -repoInfo $repoInfo -issuesRepositoryName owners/notices -existingIssues @($issue) -PAT fake -userName user | Out-Null
+        $issue.state | Should -Be 'open'
+        $issue.body | Should -Match 'permission_denied'
+        Should -Invoke CreateNewIssueForRepo -Times 0 -Exactly
+    }
+
+    It "retains stale-link evidence when a diagnostic update fails" {
+        $repo = [PSCustomObject]@{
+            repoName = 'forks/action'; forkArchived = $false; parentArchived = $false
+            parentUrl = 'https://github.com/new-owner/action'
+            compareUrl = 'https://github.com/forks/action/compare/main...new-owner:action:main'
+            upstreamResolved = $true; upstreamStatus = 'resolved'
+            comparisonAvailable = $true; updateAvailable = $false; parentMoved = $false
+        }
+        $stale = @{ number = 7; title = 'Parent repository for [forks/action] has updates available'; state = 'open'; body = '[compare link](https://github.com/forks/action/compare/main...old-owner:main)' }
+        $diagnostic = @{ number = 9; title = $issueTitle; state = 'open'; body = 'notes' }
+        Mock Get-OpenForkIssues { @($stale, $diagnostic) }
+        Mock Get-ForkIssueList { @($stale, $diagnostic) }
+        Mock Invoke-GitHubApi { throw 'issue update failed' }
+        Mock UpdateExistingUpdateIssueCompareLink {}
+        CreateIssuesForReposWithUpdates -reposWithUpdates @($repo) -issuesRepository owners/notices -PAT fake -usageOwners @() -WarningAction SilentlyContinue
+        Should -Invoke UpdateExistingUpdateIssueCompareLink -Times 0 -Exactly
+    }
+
+    It "defers stale-link repair when closed-issue lookup fails and no open diagnostic exists" {
+        $repo = [PSCustomObject]@{
+            repoName = 'forks/action'
+            forkArchived = $false
+            parentArchived = $false
+            parentUrl = 'https://github.com/new-owner/action'
+            compareUrl = 'https://github.com/forks/action/compare/main...new-owner:action:main'
+            upstreamResolved = $true
+            upstreamStatus = 'resolved'
+            comparisonAvailable = $true
+            updateAvailable = $false
+            parentMoved = $false
+        }
+        $staleIssue = @{
+            number = 7
+            title = 'Parent repository for [forks/action] has updates available'
+            state = 'open'
+            body = '[Compare the fork with its verified upstream](https://github.com/forks/action/compare/main...old-owner:action:main)'
+        }
+        Mock Get-OpenForkIssues { @($staleIssue) }
+        Mock Get-ForkIssueList { throw 'issue listing unavailable' }
+        Mock UpdateExistingUpdateIssueCompareLink {}
+        Mock CreateUpstreamAttentionIssue {}
+        Mock CreateIssueFor {}
+        CreateIssuesForReposWithUpdates -reposWithUpdates @($repo) -issuesRepository owners/notices -PAT fake `
+            -usageOwners @() -WarningAction SilentlyContinue
+        Should -Invoke UpdateExistingUpdateIssueCompareLink -Times 0 -Exactly
+        Should -Invoke CreateUpstreamAttentionIssue -Times 0 -Exactly
+    }
+
+    It "reports stale references in the step summary without marking transient failures" {
+        $repos = @(
+            [PSCustomObject]@{ repoName = 'forks/action'; parentUrl = 'https://github.com/new-owner/action'; upstreamResolved = $true; upstreamStatus = 'resolved'; comparisonAvailable = $true; updateAvailable = $false; parentMoved = $false; parentArchived = $false; forkArchived = $false; needsAttention = $false }
+            [PSCustomObject]@{ repoName = 'forks/other'; parentUrl = 'https://github.com/new-owner/other'; upstreamResolved = $true; upstreamStatus = 'transient_failure'; comparisonAvailable = $false; updateAvailable = $false; parentMoved = $false; parentArchived = $false; forkArchived = $false; needsAttention = $false }
+        )
+        $issues = @(
+            @{ number = 1; state = 'open'; title = 'Parent repository for [forks/action] has updates available'; body = '[compare link](https://github.com/forks/action/compare/main...old:main)' }
+            @{ number = 2; state = 'open'; title = 'Parent repository for [forks/other] has updates available'; body = '[compare link](https://github.com/forks/other/compare/main...old:main)' }
+        )
+        Mock Get-OpenForkIssues { $issues }
+        Mock Get-ForkIssueList { $issues }
+        Mock CreateUpstreamAttentionIssue { $true }
+        Mock CreateIssueFor {}
+        $previousSummary = $env:GITHUB_STEP_SUMMARY
+        try {
+            $env:GITHUB_STEP_SUMMARY = Join-Path $TestDrive 'summary.txt'
+            CreateIssuesForReposWithUpdates -reposWithUpdates $repos -issuesRepository owners/notices -PAT fake -usageOwners @()
+            $repos[0].needsAttention | Should -BeTrue
+            $repos[1].needsAttention | Should -BeFalse
+            Get-Content $env:GITHUB_STEP_SUMMARY | Should -Be 'Found [1] forks requiring upstream attention'
+        }
+        finally {
+            $env:GITHUB_STEP_SUMMARY = $previousSummary
+        }
     }
 
     It "reports a moved parent without creating a false update-available issue" {
