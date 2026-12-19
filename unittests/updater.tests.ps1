@@ -588,6 +588,21 @@ Describe "Action usage archived notices" {
         Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter { $method -eq 'PATCH' }
     }
 
+    It "repairs all recognized compare labels while preserving notes and is idempotent" {
+        $url = 'https://github.com/forks/action/compare/main...canonical:action:main'
+        $old = 'https://github.com/forks/action/compare/main...old:main'
+        $body = "Notes`n[Compare Link]($old)`n[COMPARE THE FORK WITH ITS VERIFIED UPSTREAM]($old)`n" +
+            '<!-- fork-updater:compare-link:start -->' + "`n### Current upstream compare`n" +
+            "[Compare the fork with its verified upstream]($url)`n" + '<!-- fork-updater:compare-link:end -->'
+        $updated = ConvertTo-CompareLinkBody -body $body -compareUrl $url
+        $updated | Should -Match '\[Compare Link\]\(https://github.com/forks/action/compare/main\.\.\.canonical:action:main\)'
+        $updated | Should -Match '\[COMPARE THE FORK WITH ITS VERIFIED UPSTREAM\]\(https://github.com/forks/action/compare/main\.\.\.canonical:action:main\)'
+        $updated | Should -Not -Match ([regex]::Escape($old))
+        $updated | Should -Match '^Notes'
+        (Get-StaleCompareReference -issues @(@{ body = $updated }) -canonicalParent 'canonical/action').isStale | Should -BeFalse
+        (ConvertTo-CompareLinkBody -body $updated -compareUrl $url) | Should -BeExactly $updated
+    }
+
     It "keeps identical managed compare sections unchanged across CRLF and LF" {
         $repoInfo.compareUrl = 'https://github.com/forks/action/compare/main...canonical:action:main'
         $sectionBody = ConvertTo-CompareLinkBody -body 'Maintainer notes' -compareUrl $repoInfo.compareUrl
@@ -647,6 +662,63 @@ Describe "Action usage archived notices" {
         Mock Get-ActionUsageScan {}
         CreateIssuesForReposWithUpdates -reposWithUpdates @($repoInfo) -issuesRepository owners/notices -PAT fake -usageOwners consumers
         Should -Invoke Get-ActionUsageScan -Times 0 -Exactly
+    }
+}
+
+Describe "Issue creation failure safety" {
+    BeforeEach {
+        $script:repo = [PSCustomObject]@{
+            repoName = 'forks/action'; forkArchived = $false; parentArchived = $false
+            parentUrl = 'https://github.com/new-owner/action'
+            compareUrl = 'https://github.com/forks/action/compare/main...new-owner:action:main'
+            upstreamResolved = $true; upstreamStatus = 'resolved'
+            comparisonAvailable = $true; updateAvailable = $false; parentMoved = $false
+        }
+        $script:staleIssue = @{
+            number = 7; title = 'Parent repository for [forks/action] has updates available'; state = 'open'
+            body = '[Compare Link](https://github.com/forks/action/compare/main...old-owner:main)'
+        }
+        Mock Get-OpenForkIssues { @($script:staleIssue) }
+        Mock Get-ForkIssueList { @($script:staleIssue) }
+        Mock UpdateExistingUpdateIssueCompareLink {}
+        Mock CreateIssueFor {}
+    }
+
+    It "propagates HTTP <status> on diagnostic creation without repairing the stale link" -ForEach @(
+        @{ status = 403 }
+        @{ status = 422 }
+    ) {
+        Mock Invoke-RestMethod {
+            $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]$status)
+            throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('creation failed', $response)
+        }
+        { CreateIssuesForReposWithUpdates -reposWithUpdates @($script:repo) -issuesRepository owners/notices -PAT fake -usageOwners @() } |
+            Should -Throw '*creation failed*'
+        Should -Invoke Invoke-RestMethod -Times 1 -Exactly
+        Should -Invoke UpdateExistingUpdateIssueCompareLink -Times 0 -Exactly
+        $script:staleIssue.body | Should -Match 'old-owner'
+    }
+
+    It "rejects a successful response without an issue number before repairing" {
+        Mock Invoke-RestMethod { @{ html_url = 'https://github.com/owners/notices/issues/9' } }
+        { CreateIssuesForReposWithUpdates -reposWithUpdates @($script:repo) -issuesRepository owners/notices -PAT fake -usageOwners @() } |
+            Should -Throw '*valid issue number*'
+        Should -Invoke UpdateExistingUpdateIssueCompareLink -Times 0 -Exactly
+    }
+
+    It "creates an issue with UTF-8 JSON and permits repair after a verified response" {
+        $script:post = $null
+        Mock Invoke-RestMethod {
+            param($Body, $Method, $Uri)
+            $script:post = @{ method = $Method; uri = $Uri; body = ([Text.Encoding]::UTF8.GetString($Body) | ConvertFrom-Json) }
+            return @{ number = 9; html_url = 'https://github.com/owners/notices/issues/9' }
+        }
+        CreateIssuesForReposWithUpdates -reposWithUpdates @($script:repo) -issuesRepository owners/notices -PAT fake -usageOwners @()
+        $script:post.method | Should -Be 'POST'
+        $script:post.uri | Should -Be 'https://api.github.com/repos/owners/notices/issues'
+        $script:post.body.title | Should -Be 'Parent repository for [forks/action] needs attention'
+        $script:post.body.body | Should -Match 'old-owner'
+        Should -Invoke UpdateExistingUpdateIssueCompareLink -Times 1 -Exactly
     }
 }
 

@@ -270,16 +270,18 @@ function ConvertTo-CompareLinkBody {
         $start = $body.IndexOf($startMarker, [StringComparison]::Ordinal)
         $end = $body.IndexOf($endMarker, $start, [StringComparison]::Ordinal) + $endMarker.Length
         $current = $body.Substring($start, $end - $start)
-        if ([regex]::Replace($current, "\r\n?", "`n") -ceq [regex]::Replace($section, "\r\n?", "`n")) { return $body }
-        return $body.Substring(0, $start) + $section + $body.Substring($end)
+        if ([regex]::Replace($current, "\r\n?", "`n") -cne [regex]::Replace($section, "\r\n?", "`n")) {
+            $body = $body.Substring(0, $start) + $section + $body.Substring($end)
+        }
     }
 
-    $compareLink = [regex]::Match($body, '\[compare link\]\([^)]+\)')
-    if ($compareLink.Success) {
-        $replacement = "[compare link]($compareUrl)"
-        if ($compareLink.Value -ceq $replacement) { return $body }
-        return $body.Substring(0, $compareLink.Index) + $replacement +
-            $body.Substring($compareLink.Index + $compareLink.Length)
+    $linkPattern = '\[(?<label>(?i:compare link|Compare the fork with its verified upstream))\]\((?<url>[^)\s]+)\)'
+    if ([regex]::IsMatch($body, $linkPattern)) {
+        return [regex]::Replace($body, $linkPattern, [System.Text.RegularExpressions.MatchEvaluator]{
+            param($match)
+            if ($match.Groups['url'].Value -ceq $compareUrl) { return $match.Value }
+            return "[$($match.Groups['label'].Value)]($compareUrl)"
+        })
     }
 
     return $body + "`n`n" + $section

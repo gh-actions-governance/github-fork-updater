@@ -5,7 +5,7 @@ function Invoke-GitHubApi {
     param (
         [string] $path,
         [string] $PAT,
-        [ValidateSet('GET', 'PATCH')]
+        [ValidateSet('GET', 'POST', 'PATCH')]
         [string] $method = 'GET',
         [object] $body
     )
@@ -527,8 +527,6 @@ function CreateNewIssueForRepo {
         [string] $labels
     )
 
-    $url = "https://api.github.com/repos/$issuesRepositoryName/issues"
-
     $labelsArray = @()
     if (![string]::IsNullOrWhiteSpace($labels)) {
         $labelsArray = @($labels -split ',')
@@ -541,7 +539,10 @@ function CreateNewIssueForRepo {
     }
 
     Write-Information -InformationAction Continue "Creating a new issue with title [$title] in repository [$issuesRepositoryName]"
-    $result = CallWebRequest -url $url -verbToUse "POST" -body $data -PAT $PAT -userName $userName
+    $result = Invoke-GitHubApi -path "/repos/$issuesRepositoryName/issues" -method POST -body $data -PAT $PAT
+    if ([string]$result.number -notmatch '^[1-9]\d*$') {
+        throw "GitHub did not return a valid issue number when creating [$title] in [$issuesRepositoryName]."
+    }
 
     Write-Information -InformationAction Continue "Issue has been created and can be found at this url: ($($result.html_url))"
 }
