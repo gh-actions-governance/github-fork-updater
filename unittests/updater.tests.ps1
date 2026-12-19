@@ -585,7 +585,6 @@ Describe "Upstream attention notices" {
     It "does not recreate a diagnostic issue that a maintainer closed" {
         $closedBody = "The updater could not safely compare the fork with its recorded upstream, or an existing update notice had a stale compare link.`n`n"
         $closedBody += Get-UpstreamStatusMessage -repoInfo $repoInfo
-        $closedIssue = @{ title = $issueTitle; state = 'closed'; number = 9; body = $closedBody }
         $script:closedDiagnostic = @{ title = $issueTitle; state = 'closed'; number = 9; body = $closedBody }
         Mock Invoke-GitHubApi { $script:closedDiagnostic }
         CreateUpstreamAttentionIssue -repoInfo $repoInfo -issuesRepositoryName owners/notices -existingIssues @($script:closedDiagnostic) -PAT fake -userName user
