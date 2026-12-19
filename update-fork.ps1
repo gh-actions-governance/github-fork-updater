@@ -23,7 +23,7 @@ function ParseIssueTitle {
     $end =  $issueTitle.IndexOf("]");
 
     $fork = $issueTitle.Substring($start, $end-$start)
-    Write-Host "Found fork repo name to update [$fork]"
+    Write-Information -InformationAction Continue "Found fork repo name to update [$fork]"
     return $fork
 }
 
@@ -55,6 +55,15 @@ function InvokeAuthenticatedForkGit {
     }
 }
 
+function InvokeForkUpdateGit {
+    param ([string[]] $gitArguments)
+
+    git @gitArguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Git operation [$($gitArguments -join ' ')] failed with exit code [$LASTEXITCODE]."
+    }
+}
+
 function UpdateFork {
     param (
         [string] $fork,
@@ -64,8 +73,8 @@ function UpdateFork {
     $forkUrl = GetForkCloneUrl -fork $fork
 
     # set user settings
-    git config --global user.email "noreply@githubupdater.com"
-    git config --global user.name "GitHub Fork Updater"
+    InvokeForkUpdateGit -gitArguments @("config", "--global", "user.email", "noreply@githubupdater.com")
+    InvokeForkUpdateGit -gitArguments @("config", "--global", "user.name", "GitHub Fork Updater")
 
     # create new temp dir to hold the fork
     New-Item -ItemType Directory $sourceDirectory
@@ -74,36 +83,52 @@ function UpdateFork {
     InvokeAuthenticatedForkGit -forkUrl $forkUrl -PAT $PAT -gitArguments @("clone", "--", $forkUrl, ".")
 
     $parent = GetParentInfo -fork $fork -PAT $PAT
-    Write-Host "Found forks parent with url [$($parent.parentUrl)]"
+    Write-Information -InformationAction Continue "Found forks parent with url [$($parent.parentUrl)] and verified repository ID [$($parent.parentId)]"
 
     # add remote to the parent
-    git remote add github $parent.parentUrl
+    InvokeForkUpdateGit -gitArguments @("remote", "add", "github", $parent.parentUrl)
 
     # fetch the changes from the parent
-    Write-Host "Fetching changes from parent repo"
-    git fetch github $parent.parentDefaultBranch --tags --force
+    Write-Information -InformationAction Continue "Fetching changes from parent repo"
+    InvokeForkUpdateGit -gitArguments @("fetch", "github", $parent.parentDefaultBranch, "--tags", "--force")
 
     # make sure you are on the right branch
-    Write-Host "Pulling all changes from the parent on branch [$($parent.parentDefaultBranch)]"
-    git checkout $parent.parentDefaultBranch
+    Write-Information -InformationAction Continue "Pulling all changes from parent branch [$($parent.parentDefaultBranch)] into fork branch [$($parent.forkDefaultBranch)]"
+    InvokeForkUpdateGit -gitArguments @("checkout", $parent.forkDefaultBranch)
 
     # merge in any changes from the branch
-    Write-Host "Merging changes from parent repo"
-    git merge github/$($parent.parentDefaultBranch) --ff
-
-    # check if there are any merge conflicts
-    $mergeConflict = git status | Select-String "both modified"
-    if ($mergeConflict) {
-        Write-Host "Found merge conflicts, aborting the update"
+    Write-Information -InformationAction Continue "Merging changes from parent repo"
+    git merge "github/$($parent.parentDefaultBranch)" --ff
+    if ($LASTEXITCODE -ne 0) {
+        Write-Information -InformationAction Continue "The upstream merge failed, aborting the update"
         git merge --abort
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Git could not abort the failed merge cleanly."
+        }
+        return 1
+    }
+
+    # Refuse to push if Git reports any unresolved conflict, including add/add.
+    $gitStatus = git status --porcelain
+    if ($LASTEXITCODE -ne 0) {
+        throw "Git status failed after merging the upstream branch with exit code [$LASTEXITCODE]."
+    }
+    $mergeConflict = $gitStatus | Select-String '^(AA|AU|UA|DD|DU|UD|UU)\s'
+    if ($mergeConflict) {
+        Write-Information -InformationAction Continue "Found merge conflicts, aborting the update"
+        git merge --abort
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Git could not abort the conflicting merge cleanly."
+        }
         return 1
     }
 
     # push the changes back to your repo
-    Write-Host "Pushing changes back to fork"
-    InvokeAuthenticatedForkGit -forkUrl $forkUrl -PAT $PAT -gitArguments @("push", "origin", $parent.parentDefaultBranch, "--tags", "--force")
+    Write-Information -InformationAction Continue "Pushing changes back to fork"
+    InvokeAuthenticatedForkGit -forkUrl $forkUrl -PAT $PAT -gitArguments @("push", "origin", $parent.forkDefaultBranch)
+    InvokeAuthenticatedForkGit -forkUrl $forkUrl -PAT $PAT -gitArguments @("push", "origin", "--tags")
 
-    Write-Host "Completed fork update"
+    Write-Information -InformationAction Continue "Completed fork update"
 }
 
 function Main {
@@ -114,21 +139,21 @@ function Main {
         [string] $issuesRepository
     )
 
-    Write-Host "Starting the update for issue with title [$issueTitle] having number [$issueId] on repository [$issuesRepository] and a PAT that has length [$($PAT.Length)]"
+    Write-Information -InformationAction Continue "Starting the update for issue with title [$issueTitle] having number [$issueId] on repository [$issuesRepository] and a PAT that has length [$($PAT.Length)]"
 
     $workflowRunUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
-    Write-Host "Found workflowRunUrl: [$workflowRunUrl]"
+    Write-Information -InformationAction Continue "Found workflowRunUrl: [$workflowRunUrl]"
 
     $fork = ParseIssueTitle -issueTitle $issueTitle
     AddCommentToIssue -number $issueId -message "Updating the fork with the incoming changes from the parent repository through [update-workflow]($workflowRunUrl)." -repoName $issuesRepository -PAT $PAT
     $forkResult = UpdateFork -fork $fork -PAT $PAT
     if ($forkResult -eq 1) {
-        Write-Host "Error with the update of the fork, halting execution"
-        AddCommentToIssue -number $issueId -message ":warning: Found merge conflicts, aborting the update" -repoName $issuesRepository -PAT $PAT
+        Write-Information -InformationAction Continue "Error with the update of the fork, halting execution"
+        AddCommentToIssue -number $issueId -message ":warning: The upstream merge failed or has conflicts. The update was aborted; check the workflow log." -repoName $issuesRepository -PAT $PAT
         return 1
     }
 
-    Write-Host "Cleaning up"
+    Write-Information -InformationAction Continue "Cleaning up"
     Set-Location ..
     Remove-Item -Force -Recurse $sourceDirectory
 
@@ -145,7 +170,7 @@ function Main {
 if ($MyInvocation.InvocationName -ne '.') {
     $result = Main -issueTitle $issueTitle -PAT $PAT -issueId $issueId -issuesRepository $issuesRepository
     if ($result -eq 1) {
-        Write-Host "Error with the update of the fork, returning with failure"
+        Write-Information -InformationAction Continue "Error with the update of the fork, returning with failure"
         exit 1
     }
 }

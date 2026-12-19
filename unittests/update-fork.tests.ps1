@@ -34,7 +34,7 @@ Describe "Fork Git authentication" {
 
     It "authenticates <operation> without putting credentials in Git arguments" -ForEach @(
         @{ operation = "clone"; gitArguments = @("clone", "--", "https://github.com/example/fork.git", ".") }
-        @{ operation = "push"; gitArguments = @("push", "origin", "main", "--tags", "--force") }
+        @{ operation = "push"; gitArguments = @("push", "origin", "main") }
     ) {
         InvokeAuthenticatedForkGit -forkUrl $script:forkUrl -PAT $script:token -gitArguments $gitArguments
         $call = $script:gitCalls[0]
@@ -76,8 +76,10 @@ Describe "Fork Git authentication" {
         Mock Set-Location {}
         Mock GetParentInfo {
             [PSCustomObject]@{
+                parentId = 22
                 parentUrl = "https://github.com/example/upstream"
                 parentDefaultBranch = "main"
+                forkDefaultBranch = "main"
             }
         }
         $output = UpdateFork -fork "example/fork" -PAT $script:token *>&1
@@ -85,12 +87,98 @@ Describe "Fork Git authentication" {
         ($output | Out-String) | Should -Not -Match "https://[^/]*@"
         ($output | Out-String) | Should -Match ([regex]::Escape($script:forkUrl))
         $authenticated = @($script:gitCalls | Where-Object Header)
-        $authenticated.Count | Should -Be 2
+        $authenticated.Count | Should -Be 3
         @($authenticated[0].Arguments) | Should -Contain "clone"
         @($authenticated[1].Arguments) | Should -Contain "push"
         $upstreamFetch = @($script:gitCalls | Where-Object { $_.Arguments -contains "fetch" })
         $upstreamFetch.Count | Should -Be 1
         $upstreamFetch[0].Header | Should -BeNullOrEmpty
+    }
+
+    It "merges the upstream branch into the fork default branch" {
+        Mock New-Item {}
+        Mock Set-Location {}
+        Mock GetParentInfo {
+            [PSCustomObject]@{
+                parentId = 22
+                parentUrl = "https://github.com/example/upstream"
+                parentDefaultBranch = "main"
+                forkDefaultBranch = "develop"
+            }
+        }
+
+        UpdateFork -fork "example/fork" -PAT $script:token | Out-Null
+        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) | Should -Contain "remote add github https://github.com/example/upstream"
+        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) | Should -Contain "fetch github main --tags --force"
+        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) | Should -Contain "checkout develop"
+        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) | Should -Contain "merge github/main --ff"
+        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) -join "`n" | Should -Match 'push origin develop'
+        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) -join "`n" | Should -Match 'push origin --tags'
+        ($script:gitCalls | Where-Object { $_.Arguments -contains "push" } | ForEach-Object { $_.Arguments -join " " }) -join "`n" | Should -Not -Match -- '--force'
+    }
+
+    It "aborts a failed merge without pushing" {
+        Mock New-Item {}
+        Mock Set-Location {}
+        Mock GetParentInfo { @{ parentId = 22; parentUrl = "https://github.com/example/upstream"; parentDefaultBranch = "main"; forkDefaultBranch = "develop" } }
+        Mock git {
+            $script:gitCalls += [PSCustomObject]@{ Arguments = @($args) }
+            if ($args -contains 'merge' -and $args -notcontains '--abort') { $global:LASTEXITCODE = 1 }
+            else { $global:LASTEXITCODE = 0 }
+        }
+        $result = UpdateFork -fork "example/fork" -PAT $script:token
+        $result | Should -Be 1
+        ($script:gitCalls | ForEach-Object { $_.Arguments -join " " }) | Should -Contain 'merge --abort'
+        Should -Invoke git -Times 0 -Exactly -ParameterFilter { $args -contains 'push' }
+    }
+
+    It "aborts an unresolved add-add conflict without pushing" {
+        Mock New-Item {}
+        Mock Set-Location {}
+        Mock GetParentInfo { @{ parentId = 22; parentUrl = "https://github.com/example/upstream"; parentDefaultBranch = "main"; forkDefaultBranch = "develop" } }
+        Mock git {
+            $global:LASTEXITCODE = 0
+            if ($args -contains 'status') { return 'AA conflicted-file' }
+        }
+        $result = UpdateFork -fork "example/fork" -PAT $script:token
+        $result | Should -Be 1
+        Should -Invoke git -Times 0 -Exactly -ParameterFilter { $args -contains 'push' }
+    }
+
+    It "resolves the fork parent by recorded ID before setting the upstream remote" {
+        Mock Invoke-GitHubApi {
+            if ($path -eq "/repos/example/fork") {
+                return @{
+                    fork = $true
+                    default_branch = "develop"
+                    parent = @{ id = 22; full_name = "old-owner/fork" }
+                }
+            }
+            if ($path -eq "/repositories/22") {
+                return @{
+                    id = 22
+                    full_name = "new-owner/upstream"
+                    html_url = "https://github.com/new-owner/upstream"
+                    default_branch = "main"
+                }
+            }
+            throw "Unexpected GitHub API path [$path]"
+        }
+
+        $parent = GetParentInfo -fork "example/fork" -PAT $script:token
+        $parent.parentId | Should -Be 22
+        $parent.parentUrl | Should -Be "https://github.com/new-owner/upstream"
+        $parent.forkDefaultBranch | Should -Be "develop"
+        $parent.parentDefaultBranch | Should -Be "main"
+        Should -Invoke Invoke-GitHubApi -Times 1 -Exactly -ParameterFilter { $path -eq "/repositories/22" }
+    }
+
+    It "does not fetch an upstream that fails stable-ID verification" {
+        Mock New-Item {}
+        Mock Set-Location {}
+        Mock GetParentInfo { throw "upstream ID could not be verified" }
+        { UpdateFork -fork "example/fork" -PAT $script:token } | Should -Throw "*could not be verified*"
+        Should -Invoke git -Times 0 -Exactly -ParameterFilter { $args -contains "fetch" }
     }
 
     It "uses a transient header only for the matching fork in real Git" {
