@@ -30,10 +30,175 @@ function Invoke-GitHubApi {
         $response = $_.Exception.Response
         $exhausted = $response -and $response.Headers.Contains('X-RateLimit-Remaining') -and
             (@($response.Headers.GetValues('X-RateLimit-Remaining'))[0] -eq '0')
-        if ([int]$response.StatusCode -in 401, 429 -or $exhausted) {
+        $rateLimited = $_.ErrorDetails.Message -match '(?i)rate limit'
+        if ([int]$response.StatusCode -eq 401 -or [int]$response.StatusCode -eq 429 -or $exhausted -or $rateLimited) {
             $_.Exception.Data['StopUsageScan'] = $true
         }
         throw
+    }
+}
+
+function Get-GitHubApiErrorDetail {
+    param ([object] $ErrorRecord)
+
+    $statusCode = $null
+    if ($null -ne $ErrorRecord.Exception.Response -and $null -ne $ErrorRecord.Exception.Response.StatusCode) {
+        $statusCode = [int]$ErrorRecord.Exception.Response.StatusCode
+    }
+
+    $category = switch ($statusCode) {
+        401 { 'permission_denied'; break }
+        403 {
+            if ($ErrorRecord.Exception.Data['StopUsageScan']) { 'rate_limited' } else { 'permission_denied' }
+            break
+        }
+        404 { 'not_found'; break }
+        429 { 'rate_limited'; break }
+        default { 'request_failed' }
+    }
+    $statusText = if ($null -eq $statusCode) { 'without an HTTP status' } else { "with HTTP status [$statusCode]" }
+
+    return [PSCustomObject]@{
+        statusCode = $statusCode
+        category = $category
+        message = "GitHub API request failed $statusText ($category)."
+    }
+}
+
+function GetCanonicalParent {
+    param (
+        [object] $parent,
+        [string] $PAT
+    )
+
+    if ($null -eq $parent -or !$parent.id -or
+        $parent.full_name -notmatch '^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$') {
+        return [PSCustomObject]@{
+            resolved = $false
+            status = 'invalid_parent_metadata'
+            httpStatus = $null
+            message = 'The fork API response did not contain a valid parent repository name and stable ID.'
+            repository = $null
+        }
+    }
+
+    try {
+        $repository = Invoke-GitHubApi -path "/repos/$($parent.full_name)" -PAT $PAT
+    }
+    catch {
+        $failure = Get-GitHubApiErrorDetail -ErrorRecord $_
+        $status = if ($failure.category -eq 'not_found') { 'unavailable_or_inaccessible' } else { $failure.category }
+        $message = $failure.message
+        if ($status -eq 'unavailable_or_inaccessible') {
+            $message = 'GitHub returned 404 for the reported parent. It may have been deleted, moved without a usable redirect, or hidden because the token lacks access.'
+        }
+        return [PSCustomObject]@{
+            resolved = $false
+            status = $status
+            httpStatus = $failure.statusCode
+            message = $message
+            repository = $null
+        }
+    }
+
+    if ($null -eq $repository -or !$repository.id) {
+        return [PSCustomObject]@{
+            resolved = $false
+            status = 'invalid_repository_response'
+            httpStatus = $null
+            message = 'GitHub did not return a repository ID for the reported parent.'
+            repository = $null
+        }
+    }
+
+    if ([string]$repository.id -ne [string]$parent.id) {
+        return [PSCustomObject]@{
+            resolved = $false
+            status = 'identity_mismatch'
+            httpStatus = $null
+            message = "The reported parent name [$($parent.full_name)] now resolves to repository ID [$($repository.id)], not the fork's recorded parent ID [$($parent.id)]. The replacement name was not trusted."
+            repository = $repository
+        }
+    }
+
+    return [PSCustomObject]@{
+        resolved = $true
+        status = 'resolved'
+        httpStatus = $null
+        message = $null
+        repository = $repository
+    }
+}
+
+function GetBranchComparison {
+    param (
+        [string] $fork,
+        [string] $forkBranch,
+        [object] $parent,
+        [string] $parentBranch,
+        [string] $PAT
+    )
+
+    if ($fork -notmatch '^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$' -or
+        $parent.owner.login -notmatch '^[A-Za-z0-9-]+$' -or
+        [string]::IsNullOrWhiteSpace($forkBranch) -or
+        [string]::IsNullOrWhiteSpace($parentBranch)) {
+        return [PSCustomObject]@{
+            available = $false
+            status = 'invalid_comparison_metadata'
+            httpStatus = $null
+            message = 'The fork or upstream default branch could not be determined.'
+            aheadBy = $null
+            behindBy = $null
+            comparisonStatus = $null
+        }
+    }
+
+    $base = [Uri]::EscapeDataString($forkBranch)
+    $head = "$($parent.owner.login):$([Uri]::EscapeDataString($parentBranch))"
+    try {
+        $comparison = Invoke-GitHubApi -path "/repos/$fork/compare/$base...$head" -PAT $PAT
+    }
+    catch {
+        $failure = Get-GitHubApiErrorDetail -ErrorRecord $_
+        $status = $failure.category
+        $message = $failure.message
+        if ($status -eq 'not_found') {
+            $status = 'comparison_unavailable'
+            $message = 'GitHub returned 404 for the branch comparison. A default branch may be missing, or the fork or upstream may be hidden from this token.'
+        }
+        return [PSCustomObject]@{
+            available = $false
+            status = $status
+            httpStatus = $failure.statusCode
+            message = $message
+            aheadBy = $null
+            behindBy = $null
+            comparisonStatus = $null
+        }
+    }
+
+    if ($null -eq $comparison.ahead_by -or $null -eq $comparison.behind_by -or
+        [string]::IsNullOrWhiteSpace($comparison.status)) {
+        return [PSCustomObject]@{
+            available = $false
+            status = 'invalid_comparison_response'
+            httpStatus = $null
+            message = 'GitHub returned a comparison response without the expected status and ahead/behind counts.'
+            aheadBy = $null
+            behindBy = $null
+            comparisonStatus = $null
+        }
+    }
+
+    return [PSCustomObject]@{
+        available = $true
+        status = 'resolved'
+        httpStatus = $null
+        message = $null
+        aheadBy = [int]$comparison.ahead_by
+        behindBy = [int]$comparison.behind_by
+        comparisonStatus = [string]$comparison.status
     }
 }
 
@@ -67,17 +232,28 @@ function Get-UsageRepositories {
     }
 }
 
+function Get-ForkIssueList {
+    param (
+        [string] $repository,
+        [string] $PAT,
+        [ValidateSet('open', 'all')]
+        [string] $state = 'open'
+    )
+
+    for ($page = 1; ; $page++) {
+        $issues = @(Invoke-GitHubApi -path "/repos/$repository/issues?state=$state&per_page=100&page=$page" -PAT $PAT)
+        $issues | Where-Object { !$_.pull_request }
+        if ($issues.Count -lt 100) { break }
+    }
+}
+
 function Get-OpenForkIssues {
     param (
         [string] $repository,
         [string] $PAT
     )
 
-    for ($page = 1; ; $page++) {
-        $issues = @(Invoke-GitHubApi -path "/repos/$repository/issues?state=open&per_page=100&page=$page" -PAT $PAT)
-        $issues | Where-Object { !$_.pull_request }
-        if ($issues.Count -lt 100) { break }
-    }
+    Get-ForkIssueList -repository $repository -PAT $PAT -state open
 }
 
 function Get-Headers {
@@ -281,8 +457,10 @@ function CreateNewIssueForRepo {
 
     $url = "https://api.github.com/repos/$issuesRepositoryName/issues"
 
-    $labelsArray = $labels -split ','
-    $labelsJson = $labelsArray | ConvertTo-Json
+    $labelsArray = @()
+    if (![string]::IsNullOrWhiteSpace($labels)) {
+        $labelsArray = @($labels -split ',')
+    }
 
     $data = [PSCustomObject]@{
         title = $title
